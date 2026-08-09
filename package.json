@@ -1,0 +1,13 @@
+{
+  "name": "cadence",
+  "version": "1.0.0",
+  "private": true,
+  "description": "ケイデンスセンサーの値を BLE で取得して WebSocket で配信する",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "@abandonware/noble": "^1.9.2-25",
+    "ws": "^8.18.0"
+  }
+}

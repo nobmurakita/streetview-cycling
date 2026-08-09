@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ケイデンスセンサー</title>
+<style>
+  body {
+    font-family: sans-serif;
+    max-width: 640px;
+    margin: 2rem auto;
+    padding: 0 1rem;
+  }
+  #cadence, #speed {
+    font-size: 4rem;
+    font-weight: bold;
+  }
+  #status {
+    color: #666;
+  }
+  #log {
+    font-family: monospace;
+    font-size: 0.8rem;
+    white-space: pre-wrap;
+    background: #f5f5f5;
+    padding: 0.5rem;
+    height: 20rem;
+    overflow-y: auto;
+  }
+</style>
+</head>
+<body>
+
+<h1>ケイデンスセンサー</h1>
+<p id="status">サーバーに接続しています…</p>
+<p><span id="cadence">--</span> rpm</p>
+<p><span id="speed">--</span> km/h</p>
+<div id="log"></div>
+
+<script>
+// センサーへの接続は server.js が担当し、ここでは WebSocket で rpm を受け取って表示するだけ
+const WS_URL = 'ws://localhost:3000';
+
+// 使用しているエアロバイクの実測値から求めた rpm→速度 の換算係数
+const KMH_PER_RPM = 0.275;
+
+const statusEl = document.getElementById('status');
+const cadenceEl = document.getElementById('cadence');
+const speedEl = document.getElementById('speed');
+const logEl = document.getElementById('log');
+
+connectWebSocket();
+
+// サーバーが落ちていても繋がるまで自動で再接続を繰り返す
+function connectWebSocket() {
+  const ws = new WebSocket(WS_URL);
+  ws.addEventListener('open', () => setStatus('サーバーに接続しました'));
+  ws.addEventListener('message', (event) => handleMessage(JSON.parse(event.data)));
+  ws.addEventListener('close', () => {
+    setStatus('サーバーとの接続が切れました。再接続します…');
+    cadenceEl.textContent = '--';
+    speedEl.textContent = '--';
+    setTimeout(connectWebSocket, 2000);
+  });
+}
+
+function handleMessage(message) {
+  if (message.type === 'cadence') {
+    cadenceEl.textContent = message.rpm.toFixed(1);
+    speedEl.textContent = (message.rpm * KMH_PER_RPM).toFixed(1);
+  } else if (message.type === 'status') {
+    setStatus(message.text);
+    log(message.text);
+  }
+}
+
+function setStatus(text) {
+  statusEl.textContent = text;
+}
+
+function log(text) {
+  const time = new Date().toLocaleTimeString('ja-JP');
+  logEl.textContent += `[${time}] ${text}\n`;
+  logEl.scrollTop = logEl.scrollHeight;
+}
+</script>
+
+</body>
+</html>
