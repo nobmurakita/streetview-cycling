@@ -36,14 +36,6 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const server = http.createServer((req, res) => {
   const urlPath = req.url === '/' ? '/index.html' : req.url.split('?')[0];
 
-  // /config.js は .env のキーをブラウザへ渡すため動的に生成する
-  if (urlPath === '/config.js') {
-    const key = process.env.MAPS_API_KEY || '';
-    res.writeHead(200, { 'Content-Type': MIME_TYPES['.js'] });
-    res.end(`window.MAPS_API_KEY = ${JSON.stringify(key)};\n`);
-    return;
-  }
-
   // Street View タイル/メタデータのプロキシ（API キーをサーバー側に隠す）
   if (urlPath.startsWith('/sv/')) {
     handleStreetView(urlPath, req, res);
@@ -152,27 +144,44 @@ function sendJson(res, data) {
   res.end(JSON.stringify(data));
 }
 
-// --- 経路取得（Directions REST）---
+// --- 経路取得（Routes API: computeRoutes）---
+const TRAVEL_MODES = { driving: 'DRIVE', bicycling: 'BICYCLE', walking: 'WALK' };
+
 async function handleRoute(req, res) {
   try {
     const params = new URL(req.url, 'http://localhost').searchParams;
-    const origin = params.get('origin');
-    const destination = params.get('destination');
-    const mode = params.get('mode') || 'driving';
-    const response = await fetch(
-      `https://maps.googleapis.com/maps/api/directions/json?origin=${origin}&destination=${destination}&mode=${mode}&key=${process.env.MAPS_API_KEY}`,
-    );
+    const [originLat, originLng] = params.get('origin').split(',').map(Number);
+    const [destLat, destLng] = params.get('destination').split(',').map(Number);
+    const travelMode = TRAVEL_MODES[params.get('mode')] || 'DRIVE';
+
+    const response = await fetch('https://routes.googleapis.com/directions/v2:computeRoutes', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Goog-Api-Key': process.env.MAPS_API_KEY,
+        // ステップごとのポリラインだけを返してもらう（道なりの密な経路にするため）
+        'X-Goog-FieldMask': 'routes.legs.steps.polyline.encodedPolyline',
+      },
+      body: JSON.stringify({
+        origin: { location: { latLng: { latitude: originLat, longitude: originLng } } },
+        destination: { location: { latLng: { latitude: destLat, longitude: destLng } } },
+        travelMode,
+        polylineEncoding: 'ENCODED_POLYLINE',
+      }),
+    });
     const data = await response.json();
-    if (data.status !== 'OK') {
-      sendJson(res, { status: data.status, path: [] });
+    if (!data.routes || !data.routes[0]) {
+      sendJson(res, { status: 'ZERO_RESULTS', path: [], detail: data.error });
       return;
     }
     // 各ステップのポリラインを連結して道なりの密な経路にする
     const path = [];
-    for (const step of data.routes[0].legs[0].steps) {
-      for (const point of decodePolyline(step.polyline.points)) {
-        const last = path[path.length - 1];
-        if (!last || last.lat !== point.lat || last.lng !== point.lng) path.push(point);
+    for (const leg of data.routes[0].legs) {
+      for (const step of leg.steps) {
+        for (const point of decodePolyline(step.polyline.encodedPolyline)) {
+          const last = path[path.length - 1];
+          if (!last || last.lat !== point.lat || last.lng !== point.lng) path.push(point);
+        }
       }
     }
     sendJson(res, { status: 'OK', path });
