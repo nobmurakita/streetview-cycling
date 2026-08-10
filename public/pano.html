@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Street View 自前描画プロトタイプ</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+  #view { display: block; width: 100%; height: 100%; }
+  #overlay {
+    position: fixed;
+    top: 0;
+    left: 0;
+    padding: 0.5rem 1rem;
+    background: rgba(0, 0, 0, 0.55);
+    color: #fff;
+    font-family: sans-serif;
+    font-size: 0.85rem;
+    line-height: 1.5;
+  }
+  #overlay b { font-size: 1rem; }
+  #attribution {
+    position: fixed;
+    right: 0;
+    bottom: 0;
+    padding: 0.25rem 0.5rem;
+    background: rgba(0, 0, 0, 0.55);
+    color: #fff;
+    font-family: sans-serif;
+    font-size: 0.7rem;
+  }
+  #message:not([hidden]) {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #fff;
+    font-family: sans-serif;
+    text-align: center;
+    padding: 2rem;
+  }
+</style>
+</head>
+<body>
+
+<canvas id="view"></canvas>
+<div id="overlay">
+  <div>画質
+    <select id="quality">
+      <option value="2">低画質（zoom 2）</option>
+      <option value="3" selected>デフォルト（zoom 3）</option>
+      <option value="4">高画質（zoom 4）</option>
+    </select>
+    / タイル数 <b id="tiles">-</b></div>
+  <div>ドラッグで見回し・ホイールでズーム</div>
+  <div id="status">読み込み中…</div>
+</div>
+<div id="attribution"></div>
+<div id="message" hidden></div>
+
+<script>
+// three.js の読み込み失敗などモジュール内で捕捉できないエラーも画面に出す
+function showFatal(text) {
+  const m = document.getElementById('message');
+  m.textContent = text;
+  m.hidden = false;
+}
+window.addEventListener('error', (e) => showFatal(`エラー: ${e.message || e.filename}`));
+window.addEventListener('unhandledrejection', (e) => showFatal(`エラー: ${e.reason?.message || e.reason}`));
+</script>
+
+<script type="module">
+import * as THREE from 'https://unpkg.com/three@0.160.0/build/three.module.js';
+
+// 画質を確認する地点（祝田橋交差点付近＝Google 公式パノラマ・2023年撮影・最大 zoom 5）
+const LOCATION = { lat: 35.6772, lng: 139.7545 };
+
+const el = (id) => document.getElementById(id);
+const canvas = el('view');
+
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(75, 1, 0.1, 1100);
+// 球体を内側から見るために左右反転する
+const sphere = new THREE.Mesh(
+  new THREE.SphereGeometry(500, 60, 40).scale(-1, 1, 1),
+  new THREE.MeshBasicMaterial(),
+);
+scene.add(sphere);
+
+let panoId = null;
+let meta = null;
+let maxZoom = 0;
+let currentCanvas = null; // 現在表示中のパノラマ画像（次の読み込みのベースに使う）
+let lon = 0;
+let lat = 0;
+
+resize();
+window.addEventListener('resize', resize);
+setupInteraction();
+start();
+
+async function start() {
+  try {
+    panoId = await fetchPanoId();
+    if (!panoId) {
+      showMessage('この地点に Street View パノラマが見つかりません');
+      return;
+    }
+    meta = await fetchMetadata(panoId);
+    maxZoom = Math.round(Math.log2(meta.imageWidth / meta.tileWidth));
+    el('attribution').textContent = [meta.copyright, meta.date].filter(Boolean).join('  ');
+    lon = meta.heading || 0;
+    await loadPanorama(Number(el('quality').value));
+    animate();
+  } catch (error) {
+    showMessage(`読み込みエラー: ${error.message}`);
+  }
+}
+
+async function fetchPanoId() {
+  const response = await fetch(`/sv/panoid?lat=${LOCATION.lat}&lng=${LOCATION.lng}&radius=50`);
+  const data = await response.json();
+  return data.panoIds && data.panoIds[0];
+}
+
+async function fetchMetadata(id) {
+  const response = await fetch(`/sv/metadata?panoId=${encodeURIComponent(id)}`);
+  return response.json();
+}
+
+// 指定 zoom のパノラマ全タイルを取得して球体テクスチャに合成する
+async function loadPanorama(requestedZoom) {
+  const zoom = Math.max(0, Math.min(maxZoom, requestedZoom));
+  const { cols, rows, levelWidth, levelHeight } = tileGrid(zoom);
+  el('tiles').textContent = cols * rows;
+  el('status').textContent = 'タイル読み込み中…';
+
+  const texCanvas = document.createElement('canvas');
+  texCanvas.width = levelWidth;
+  texCanvas.height = levelHeight;
+  const ctx = texCanvas.getContext('2d');
+  // 直前の表示を拡大して即ベースにする（黒画面を避け、切替を即座に見せる）
+  if (currentCanvas) ctx.drawImage(currentCanvas, 0, 0, levelWidth, levelHeight);
+
+  // テクスチャを先に反映し、タイルが届くたびに更新して段階的に鮮明化する
+  const texture = new THREE.CanvasTexture(texCanvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  const previous = sphere.material.map;
+  sphere.material.map = texture;
+  sphere.material.needsUpdate = true;
+
+  const jobs = [];
+  for (let y = 0; y < rows; y++) {
+    for (let x = 0; x < cols; x++) {
+      jobs.push(
+        loadTile(zoom, x, y)
+          .then((img) => {
+            ctx.drawImage(img, x * meta.tileWidth, y * meta.tileHeight);
+            texture.needsUpdate = true;
+          })
+          .catch(() => {}), // 欠けタイルは無視
+      );
+    }
+  }
+  await Promise.all(jobs);
+
+  previous?.dispose();
+  currentCanvas = texCanvas;
+  el('status').textContent = '完了';
+}
+
+// zoom ごとのタイル格子と、その解像度を求める
+function tileGrid(zoom) {
+  const scale = Math.pow(2, maxZoom - zoom);
+  const levelWidth = Math.ceil(meta.imageWidth / scale);
+  const levelHeight = Math.ceil(meta.imageHeight / scale);
+  return {
+    cols: Math.ceil(levelWidth / meta.tileWidth),
+    rows: Math.ceil(levelHeight / meta.tileHeight),
+    levelWidth,
+    levelHeight,
+  };
+}
+
+function loadTile(zoom, x, y) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = reject;
+    img.src = `/sv/tile?panoId=${encodeURIComponent(panoId)}&z=${zoom}&x=${x}&y=${y}`;
+  });
+}
+
+function animate() {
+  requestAnimationFrame(animate);
+  const phi = THREE.MathUtils.degToRad(90 - lat);
+  const theta = THREE.MathUtils.degToRad(lon);
+  camera.lookAt(
+    Math.sin(phi) * Math.cos(theta),
+    Math.cos(phi),
+    Math.sin(phi) * Math.sin(theta),
+  );
+  renderer.render(scene, camera);
+}
+
+function setupInteraction() {
+  let dragging = false;
+  let prevX = 0;
+  let prevY = 0;
+  canvas.addEventListener('pointerdown', (event) => {
+    dragging = true;
+    prevX = event.clientX;
+    prevY = event.clientY;
+  });
+  window.addEventListener('pointerup', () => { dragging = false; });
+  window.addEventListener('pointermove', (event) => {
+    if (!dragging) return;
+    lon -= (event.clientX - prevX) * 0.1;
+    lat = Math.max(-85, Math.min(85, lat + (event.clientY - prevY) * 0.1));
+    prevX = event.clientX;
+    prevY = event.clientY;
+  });
+  canvas.addEventListener('wheel', (event) => {
+    camera.fov = Math.max(20, Math.min(90, camera.fov + event.deltaY * 0.05));
+    camera.updateProjectionMatrix();
+    event.preventDefault();
+  }, { passive: false });
+  el('quality').addEventListener('change', () => loadPanorama(Number(el('quality').value)));
+}
+
+function resize() {
+  renderer.setPixelRatio(window.devicePixelRatio);
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+}
+
+function showMessage(text) {
+  el('message').textContent = text;
+  el('message').hidden = false;
+}
+</script>
+
+</body>
+</html>

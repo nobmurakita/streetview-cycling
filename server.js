@@ -44,6 +44,18 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  // Street View タイル/メタデータのプロキシ（API キーをサーバー側に隠す）
+  if (urlPath.startsWith('/sv/')) {
+    handleStreetView(urlPath, req, res);
+    return;
+  }
+
+  // 経路取得（Directions REST をプロキシ）
+  if (urlPath === '/route') {
+    handleRoute(req, res);
+    return;
+  }
+
   const filePath = path.join(PUBLIC_DIR, path.normalize(urlPath));
   // public/ の外へのアクセスを防ぐ
   if (!filePath.startsWith(PUBLIC_DIR)) {
@@ -61,6 +73,145 @@ const server = http.createServer((req, res) => {
     res.end(data);
   });
 });
+
+// --- Map Tiles API (Street View) のプロキシ ---
+const TILES_BASE = 'https://tile.googleapis.com/v1';
+let sessionPromise = null;
+
+// セッショントークンを発行してキャッシュする（有効期限が切れたら破棄して再取得）
+function getStreetViewSession() {
+  if (!sessionPromise) {
+    sessionPromise = fetch(`${TILES_BASE}/createSession?key=${process.env.MAPS_API_KEY}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mapType: 'streetview', language: 'ja-JP', region: 'JP' }),
+    })
+      .then((response) => response.json())
+      .then((data) => {
+        if (!data.session) throw new Error(`セッション作成に失敗: ${JSON.stringify(data)}`);
+        return data.session;
+      })
+      .catch((error) => {
+        sessionPromise = null;
+        throw error;
+      });
+  }
+  return sessionPromise;
+}
+
+async function handleStreetView(urlPath, req, res) {
+  try {
+    const params = new URL(req.url, 'http://localhost').searchParams;
+    const session = await getStreetViewSession();
+    const key = process.env.MAPS_API_KEY;
+
+    if (urlPath === '/sv/panoid') {
+      const lat = Number(params.get('lat'));
+      const lng = Number(params.get('lng'));
+      const radius = Number(params.get('radius')) || 50;
+      const response = await fetch(`${TILES_BASE}/streetview/panoIds?session=${session}&key=${key}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ locations: [{ lat, lng }], radius }),
+      });
+      sendJson(res, await response.json());
+      return;
+    }
+
+    if (urlPath === '/sv/metadata') {
+      const panoId = encodeURIComponent(params.get('panoId'));
+      const response = await fetch(`${TILES_BASE}/streetview/metadata?session=${session}&key=${key}&panoId=${panoId}`);
+      sendJson(res, await response.json());
+      return;
+    }
+
+    if (urlPath === '/sv/tile') {
+      const panoId = encodeURIComponent(params.get('panoId'));
+      const { z, x, y } = { z: params.get('z'), x: params.get('x'), y: params.get('y') };
+      const response = await fetch(`${TILES_BASE}/streetview/tiles/${z}/${x}/${y}?session=${session}&key=${key}&panoId=${panoId}`);
+      if (!response.ok) {
+        res.writeHead(response.status);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': response.headers.get('content-type') || 'image/jpeg' });
+      res.end(Buffer.from(await response.arrayBuffer()));
+      return;
+    }
+
+    res.writeHead(404);
+    res.end('Not Found');
+  } catch (error) {
+    res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: String(error) }));
+  }
+}
+
+function sendJson(res, data) {
+  res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify(data));
+}
+
+// --- 経路取得（Directions REST）---
+async function handleRoute(req, res) {
+  try {
+    const params = new URL(req.url, 'http://localhost').searchParams;
+    const origin = params.get('origin');
+    const destination = params.get('destination');
+    const mode = params.get('mode') || 'driving';
+    const response = await fetch(
+      `https://maps.googleapis.com/maps/api/directions/json?origin=${origin}&destination=${destination}&mode=${mode}&key=${process.env.MAPS_API_KEY}`,
+    );
+    const data = await response.json();
+    if (data.status !== 'OK') {
+      sendJson(res, { status: data.status, path: [] });
+      return;
+    }
+    // 各ステップのポリラインを連結して道なりの密な経路にする
+    const path = [];
+    for (const step of data.routes[0].legs[0].steps) {
+      for (const point of decodePolyline(step.polyline.points)) {
+        const last = path[path.length - 1];
+        if (!last || last.lat !== point.lat || last.lng !== point.lng) path.push(point);
+      }
+    }
+    sendJson(res, { status: 'OK', path });
+  } catch (error) {
+    res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: String(error) }));
+  }
+}
+
+// Google のエンコード済みポリラインを [{lat, lng}] に展開する
+function decodePolyline(encoded) {
+  const points = [];
+  let index = 0;
+  let lat = 0;
+  let lng = 0;
+  while (index < encoded.length) {
+    let result = 0;
+    let shift = 0;
+    let byte;
+    do {
+      byte = encoded.charCodeAt(index++) - 63;
+      result |= (byte & 0x1f) << shift;
+      shift += 5;
+    } while (byte >= 0x20);
+    lat += result & 1 ? ~(result >> 1) : result >> 1;
+
+    result = 0;
+    shift = 0;
+    do {
+      byte = encoded.charCodeAt(index++) - 63;
+      result |= (byte & 0x1f) << shift;
+      shift += 5;
+    } while (byte >= 0x20);
+    lng += result & 1 ? ~(result >> 1) : result >> 1;
+
+    points.push({ lat: lat / 1e5, lng: lng / 1e5 });
+  }
+  return points;
+}
 
 // --- WebSocket: ブラウザへ rpm と状態を配信 ---
 const wss = new WebSocketServer({ server });

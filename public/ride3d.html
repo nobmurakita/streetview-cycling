@@ -1,0 +1,437 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Street View サイクリング（自前描画・ルート誘導 links）</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+  #view { display: block; width: 100%; height: 100%; }
+  #overlay {
+    position: fixed;
+    top: 0;
+    left: 0;
+    padding: 0.5rem 1rem;
+    background: rgba(0, 0, 0, 0.55);
+    color: #fff;
+    font-family: sans-serif;
+    font-size: 0.85rem;
+    line-height: 1.5;
+  }
+  #overlay b { font-size: 1.4rem; }
+  #overlay .hint { font-size: 0.75rem; opacity: 0.8; }
+  #attribution {
+    position: fixed;
+    right: 0;
+    bottom: 0;
+    padding: 0.25rem 0.5rem;
+    background: rgba(0, 0, 0, 0.55);
+    color: #fff;
+    font-family: sans-serif;
+    font-size: 0.7rem;
+  }
+  #message:not([hidden]) {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #fff;
+    font-family: sans-serif;
+    text-align: center;
+    padding: 2rem;
+  }
+</style>
+</head>
+<body>
+
+<canvas id="view"></canvas>
+<div id="overlay">
+  <div><b id="progress">0</b>% ・ <span id="steps">0</span>歩 <span id="road"></span></div>
+  <div>方位補正 <span id="offset">-</span>°（進行 <span id="dir">-</span>° / 画像 <span id="pano">-</span>°）</div>
+  <div id="status">準備中…</div>
+  <div class="hint">スペース: 前進 ／ ドラッグ: 見回し ／ ← →: 向き補正</div>
+</div>
+<div id="attribution"></div>
+<div id="message" hidden></div>
+
+<script>
+window.addEventListener('error', (e) => showFatal(`エラー: ${e.message || e.filename}`));
+window.addEventListener('unhandledrejection', (e) => showFatal(`エラー: ${e.reason?.message || e.reason}`));
+function showFatal(text) {
+  const m = document.getElementById('message');
+  m.textContent = text;
+  m.hidden = false;
+}
+</script>
+
+<script type="module">
+import * as THREE from 'https://unpkg.com/three@0.160.0/build/three.module.js';
+
+// --- 設定（プロトタイプではベタ書き）---
+const RIDE_ROUTE = {
+  origin: '35.6772,139.7545',      // 祝田橋交差点付近（公式パノラマ）
+  destination: '35.6796,139.7580', // 内堀通り
+  mode: 'driving',
+};
+const ZOOM = 3;                 // パノラマ画質（タイル zoom）
+const LOOK_AHEAD_M = 20;        // ルートの進行方向を先読みする距離
+const ELEVATION_DROP_M = 10;    // これ以上低いリンクは地下とみなし除外
+const FORWARD_LIMIT_DEG = 120;  // ルート方向からこの角度以内のリンクだけ前進候補にする
+
+const el = (id) => document.getElementById(id);
+const canvas = el('view');
+
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(75, 1, 0.1, 1100);
+const sphere = new THREE.Mesh(
+  new THREE.SphereGeometry(500, 60, 40).scale(-1, 1, 1),
+  new THREE.MeshBasicMaterial(),
+);
+scene.add(sphere);
+
+let routePath = null;    // 予定ルートの座標列
+let cumulative = null;   // ルート各点までの累積距離
+let totalDistance = 0;
+let routeCursor = 0;     // ルート上の現在位置（距離）
+
+let currentHeading = 0;  // カメラの正面（＝次に進むパノラマの方向）
+let currentLinks = [];
+let plannedLink = null;  // 次にスペースで進むリンク（＝次に表示するパノラマ）
+let prefetch = null;     // 次のパノラマの先読み（{ panoId, ready: Promise<{meta, texture}> }）
+let panoHeading = 0;
+let lastElevation = null;
+let headingOffset = 180;
+let stepCount = 0;
+let busy = false;
+let lon = 0;
+let lat = 0;
+
+resize();
+window.addEventListener('resize', resize);
+setupInteraction();
+start();
+
+async function start() {
+  try {
+    setStatus('経路を取得中…');
+    routePath = await fetchRoute();
+    if (routePath.length < 2) {
+      showFatal('経路を取得できませんでした');
+      return;
+    }
+    cumulative = buildCumulative(routePath);
+    totalDistance = cumulative[cumulative.length - 1];
+
+    const panoId = await fetchPanoId(routePath[0]);
+    if (!panoId) {
+      showFatal('出発地点に Street View パノラマが見つかりません');
+      return;
+    }
+    await goToPano(panoId);
+    animate();
+  } catch (error) {
+    showFatal(`読み込みエラー: ${error.message}`);
+  }
+}
+
+// スペース1回で、予定ルートの進行方向に最も近いリンクへ進む
+async function stepForward() {
+  if (busy) return;
+  if (routeCursor >= totalDistance - 1) {
+    setStatus('ゴール！');
+    return;
+  }
+  const link = plannedLink;
+  if (!link) {
+    setStatus('前方にリンクなし（スペースで再試行）');
+    return;
+  }
+  busy = true;
+  try {
+    // 先読み済みならそのテクスチャで即時切替、途中なら完了を待つ
+    let preloaded = null;
+    if (prefetch && prefetch.panoId === link.panoId) {
+      preloaded = await prefetch.ready;
+    }
+    prefetch = null;
+    await goToPano(link.panoId, preloaded);
+    el('road').textContent = link.text || '';
+    stepCount++;
+    el('steps').textContent = stepCount;
+  } finally {
+    busy = false;
+  }
+}
+
+// 予定ルートの方向 desiredHeading に最も近く、地下でないリンクを選ぶ
+function chooseForwardLink(links, desiredHeading) {
+  let best = null;
+  let bestDiff = Infinity;
+  for (const link of links) {
+    if (lastElevation !== null && typeof link.elevationAboveEgm96 === 'number' &&
+        link.elevationAboveEgm96 < lastElevation - ELEVATION_DROP_M) {
+      continue; // 地下へのリンクは除外
+    }
+    const diff = angleDiff(link.heading, desiredHeading);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      best = link;
+    }
+  }
+  return bestDiff <= FORWARD_LIMIT_DEG ? best : null;
+}
+
+// パノラマを切り替える。preloaded があればメタ・テクスチャを再利用して即時切替
+async function goToPano(panoId, preloaded) {
+  const meta = preloaded?.meta || await fetchMetadata(panoId);
+  const texture = preloaded?.texture || await buildPanoramaTexture(panoId, meta);
+  applyPano(meta, texture);
+  prefetchNext();
+}
+
+// パノラマ・状態・向きを反映する
+function applyPano(meta, texture) {
+  panoHeading = meta.heading || 0;
+  currentLinks = meta.links || [];
+  if (typeof meta.originalElevationAboveEgm96 === 'number') lastElevation = meta.originalElevationAboveEgm96;
+  // 到達したパノラマの位置をルート上に投影して現在位置を前進させる
+  routeCursor = projectOntoRoute({ lat: meta.lat, lng: meta.lng }, routeCursor);
+  // 次に進むリンク（＝次に表示するパノラマ）を先に決め、その方向を正面にする
+  plannedLink = chooseForwardLink(currentLinks, routeBearingAt(routeCursor));
+  currentHeading = plannedLink ? plannedLink.heading : routeBearingAt(routeCursor);
+  el('progress').textContent = ((routeCursor / totalDistance) * 100).toFixed(0);
+  el('attribution').textContent = [meta.copyright, meta.date].filter(Boolean).join('  ');
+  sphere.material.map?.dispose();
+  sphere.material.map = texture;
+  sphere.material.needsUpdate = true;
+  aimForward();
+  setStatus('走行中');
+}
+
+// 次に進むパノラマのタイルをバックグラウンドで先読みしておく
+function prefetchNext() {
+  const link = plannedLink;
+  if (!link) {
+    prefetch = null;
+    return;
+  }
+  if (prefetch && prefetch.panoId === link.panoId) return; // 既に先読み中
+  const panoId = link.panoId;
+  const ready = (async () => {
+    const meta = await fetchMetadata(panoId);
+    const texture = await buildPanoramaTexture(panoId, meta);
+    return { meta, texture };
+  })();
+  prefetch = { panoId, ready };
+}
+
+function aimForward() {
+  lon = currentHeading - panoHeading + headingOffset;
+  lat = 0;
+  el('offset').textContent = headingOffset;
+  el('dir').textContent = Math.round(currentHeading);
+  el('pano').textContent = Math.round(panoHeading);
+}
+
+// --- パノラマ描画 ---
+// パノラマ全タイルを取得して球体テクスチャを作って返す（貼り付けはしない）
+async function buildPanoramaTexture(panoId, meta) {
+  const maxZoom = Math.round(Math.log2(meta.imageWidth / meta.tileWidth));
+  const zoom = Math.min(ZOOM, maxZoom);
+  const scale = Math.pow(2, maxZoom - zoom);
+  const levelWidth = Math.ceil(meta.imageWidth / scale);
+  const levelHeight = Math.ceil(meta.imageHeight / scale);
+  const cols = Math.ceil(levelWidth / meta.tileWidth);
+  const rows = Math.ceil(levelHeight / meta.tileHeight);
+
+  const texCanvas = document.createElement('canvas');
+  texCanvas.width = levelWidth;
+  texCanvas.height = levelHeight;
+  const ctx = texCanvas.getContext('2d');
+
+  const jobs = [];
+  for (let y = 0; y < rows; y++) {
+    for (let x = 0; x < cols; x++) {
+      jobs.push(
+        loadTile(panoId, zoom, x, y)
+          .then((img) => ctx.drawImage(img, x * meta.tileWidth, y * meta.tileHeight))
+          .catch(() => {}),
+      );
+    }
+  }
+  await Promise.all(jobs);
+
+  const texture = new THREE.CanvasTexture(texCanvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  return texture;
+}
+
+// --- サーバー API ---
+async function fetchRoute() {
+  const response = await fetch(`/route?origin=${RIDE_ROUTE.origin}&destination=${RIDE_ROUTE.destination}&mode=${RIDE_ROUTE.mode}`);
+  const data = await response.json();
+  return data.path || [];
+}
+
+async function fetchPanoId(location) {
+  const response = await fetch(`/sv/panoid?lat=${location.lat}&lng=${location.lng}&radius=50`);
+  const data = await response.json();
+  return data.panoIds && data.panoIds[0];
+}
+
+async function fetchMetadata(panoId) {
+  const response = await fetch(`/sv/metadata?panoId=${encodeURIComponent(panoId)}`);
+  return response.json();
+}
+
+function loadTile(panoId, zoom, x, y) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = reject;
+    img.src = `/sv/tile?panoId=${encodeURIComponent(panoId)}&z=${zoom}&x=${x}&y=${y}`;
+  });
+}
+
+// --- ルートの幾何計算 ---
+function buildCumulative(points) {
+  const list = [0];
+  for (let i = 1; i < points.length; i++) {
+    list[i] = list[i - 1] + distanceM(points[i - 1], points[i]);
+  }
+  return list;
+}
+
+// ルート上の距離 d の座標
+function positionAt(d) {
+  const clamped = Math.max(0, Math.min(d, totalDistance));
+  let i = 1;
+  while (i < cumulative.length - 1 && cumulative[i] < clamped) i++;
+  const segment = cumulative[i] - cumulative[i - 1] || 1;
+  const fraction = Math.min(1, Math.max(0, (clamped - cumulative[i - 1]) / segment));
+  return interpolate(points(i - 1), points(i), fraction);
+}
+
+// ルート上の距離 d での進行方位（少し先を先読み）
+function routeBearingAt(d) {
+  return bearingDeg(positionAt(d), positionAt(Math.min(totalDistance, d + LOOK_AHEAD_M)));
+}
+
+// 座標をルート上へ投影し、現在位置以降で最も近い距離を返す（後戻りしない）
+function projectOntoRoute(location, minDistance) {
+  let bestDistance = minDistance;
+  let bestError = Infinity;
+  for (let i = 1; i < routePath.length; i++) {
+    if (cumulative[i] < minDistance - 5) continue; // すでに通過した区間は無視
+    const projected = closestPointOnSegment(location, routePath[i - 1], routePath[i]);
+    const distanceAlong = cumulative[i - 1] + projected.t * (cumulative[i] - cumulative[i - 1]);
+    if (distanceAlong < minDistance - 5) continue;
+    const error = distanceM(location, projected.point);
+    if (error < bestError) {
+      bestError = error;
+      bestDistance = distanceAlong;
+    }
+  }
+  return bestDistance;
+}
+
+// 線分 ab に対する点 p の最近点（短距離なので平面近似）
+function closestPointOnSegment(p, a, b) {
+  const k = Math.cos(toRad(a.lat));
+  const ax = a.lng * k;
+  const ay = a.lat;
+  const dx = b.lng * k - ax;
+  const dy = b.lat - ay;
+  const lengthSq = dx * dx + dy * dy || 1e-12;
+  let t = ((p.lng * k - ax) * dx + (p.lat - ay) * dy) / lengthSq;
+  t = Math.max(0, Math.min(1, t));
+  return { t, point: interpolate(a, b, t) };
+}
+
+const points = (i) => routePath[i];
+
+function distanceM(a, b) {
+  const R = 6371000;
+  const lat1 = toRad(a.lat);
+  const lat2 = toRad(b.lat);
+  const h = Math.sin(toRad(b.lat - a.lat) / 2) ** 2 +
+    Math.cos(lat1) * Math.cos(lat2) * Math.sin(toRad(b.lng - a.lng) / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+
+function bearingDeg(a, b) {
+  const lat1 = toRad(a.lat);
+  const lat2 = toRad(b.lat);
+  const dLng = toRad(b.lng - a.lng);
+  const y = Math.sin(dLng) * Math.cos(lat2);
+  const x = Math.cos(lat1) * Math.sin(lat2) - Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLng);
+  return (toDeg(Math.atan2(y, x)) + 360) % 360;
+}
+
+function interpolate(a, b, fraction) {
+  return { lat: a.lat + (b.lat - a.lat) * fraction, lng: a.lng + (b.lng - a.lng) * fraction };
+}
+
+function angleDiff(a, b) {
+  return Math.abs(((a - b + 540) % 360) - 180);
+}
+
+function toRad(deg) { return (deg * Math.PI) / 180; }
+function toDeg(rad) { return (rad * 180) / Math.PI; }
+
+// --- 描画ループ・操作 ---
+function animate() {
+  requestAnimationFrame(animate);
+  const phi = THREE.MathUtils.degToRad(90 - lat);
+  const theta = THREE.MathUtils.degToRad(lon);
+  camera.lookAt(
+    Math.sin(phi) * Math.cos(theta),
+    Math.cos(phi),
+    Math.sin(phi) * Math.sin(theta),
+  );
+  renderer.render(scene, camera);
+}
+
+function setupInteraction() {
+  let dragging = false;
+  let prevX = 0;
+  let prevY = 0;
+  canvas.addEventListener('pointerdown', (event) => {
+    dragging = true;
+    prevX = event.clientX;
+    prevY = event.clientY;
+  });
+  window.addEventListener('pointerup', () => { dragging = false; });
+  window.addEventListener('pointermove', (event) => {
+    if (!dragging) return;
+    lon -= (event.clientX - prevX) * 0.1;
+    lat = Math.max(-85, Math.min(85, lat + (event.clientY - prevY) * 0.1));
+    prevX = event.clientX;
+    prevY = event.clientY;
+  });
+  window.addEventListener('keydown', (event) => {
+    if (event.code === 'Space' && !event.repeat) {
+      event.preventDefault();
+      stepForward();
+    }
+    if (event.code === 'ArrowLeft') { headingOffset -= 5; aimForward(); }
+    if (event.code === 'ArrowRight') { headingOffset += 5; aimForward(); }
+  });
+}
+
+function setStatus(text) {
+  el('status').textContent = text;
+}
+
+function resize() {
+  renderer.setPixelRatio(window.devicePixelRatio);
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+}
+</script>
+
+</body>
+</html>
