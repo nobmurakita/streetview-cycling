@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Street View サイクリング（自前描画・ルート誘導 links）</title>
+<title>Street View サイクリング（自前描画・距離間引き）</title>
 <style>
   html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
   #view { display: block; width: 100%; height: 100%; }
@@ -47,7 +47,7 @@
 
 <canvas id="view"></canvas>
 <div id="overlay">
-  <div><b id="progress">0</b>% ・ <span id="steps">0</span>歩 <span id="road"></span></div>
+  <div><b id="progress">0</b>% ・ <span id="steps">0</span>歩</div>
   <div>方位補正 <span id="offset">-</span>°（進行 <span id="dir">-</span>° / 画像 <span id="pano">-</span>°）</div>
   <div id="status">準備中…</div>
   <div class="hint">スペース: 前進 ／ ドラッグ: 見回し ／ ← →: 向き補正</div>
@@ -74,8 +74,9 @@ const RIDE_ROUTE = {
   destination: '35.6796,139.7580', // 内堀通り
   mode: 'driving',
 };
-const ZOOM = 3;                 // パノラマ画質（タイル zoom）
-const LOOK_AHEAD_M = 20;        // ルートの進行方向を先読みする距離
+const ZOOM = 2;                 // パノラマ画質（開発中は 2 でタイル消費を抑える。通常 3 / 高画質 4）
+const STEP_M = 20;              // 描画するパノラマの間隔（links を辿ってこの距離ごとに描画）
+const LOOK_AHEAD_M = 20;        // ルート進行方向の先読み距離
 const ELEVATION_DROP_M = 10;    // これ以上低いリンクは地下とみなし除外
 const FORWARD_LIMIT_DEG = 120;  // ルート方向からこの角度以内のリンクだけ前進候補にする
 
@@ -91,18 +92,19 @@ const sphere = new THREE.Mesh(
 );
 scene.add(sphere);
 
-let routePath = null;    // 予定ルートの座標列
-let cumulative = null;   // ルート各点までの累積距離
+let routePath = null;
+let cumulative = null;
 let totalDistance = 0;
-let routeCursor = 0;     // ルート上の現在位置（距離）
+let routeCursor = 0;      // ルート上の現在位置（距離）
 
-let currentHeading = 0;  // カメラの正面（＝次に進むパノラマの方向）
-let currentLinks = [];
-let plannedLink = null;  // 次にスペースで進むリンク（＝次に表示するパノラマ）
-let prefetch = null;     // 次のパノラマの先読み（{ panoId, ready: Promise<{meta, texture}> }）
+let currentMeta = null;   // 現在描画中のパノラマのメタデータ
+let currentHeading = 0;   // カメラの正面（＝次に描画するパノラマの方向）
 let panoHeading = 0;
 let lastElevation = null;
 let headingOffset = 180;
+
+let nextTarget = null;    // 次に描画するパノラマ { meta, cursor, texture }
+let planId = 0;           // 先読み計画の世代（古い計画を破棄する）
 let stepCount = 0;
 let busy = false;
 let lon = 0;
@@ -129,49 +131,102 @@ async function start() {
       showFatal('出発地点に Street View パノラマが見つかりません');
       return;
     }
-    await goToPano(panoId);
+    const meta = await fetchMetadata(panoId);
+    const texture = await buildPanoramaTexture(panoId, meta);
+    showPano(meta, texture, projectOntoRoute({ lat: meta.lat, lng: meta.lng }, 0));
     animate();
   } catch (error) {
     showFatal(`読み込みエラー: ${error.message}`);
   }
 }
 
-// スペース1回で、予定ルートの進行方向に最も近いリンクへ進む
-async function stepForward() {
+// スペース1回で、先読み済みの次の描画対象へ即時に切り替える
+function stepForward() {
   if (busy) return;
-  if (routeCursor >= totalDistance - 1) {
-    setStatus('ゴール！');
-    return;
-  }
-  const link = plannedLink;
-  if (!link) {
-    setStatus('前方にリンクなし（スペースで再試行）');
+  if (!nextTarget) {
+    setStatus('先を計算中…（少し待ってスペース）');
     return;
   }
   busy = true;
-  try {
-    // 先読み済みならそのテクスチャで即時切替、途中なら完了を待つ
-    let preloaded = null;
-    if (prefetch && prefetch.panoId === link.panoId) {
-      preloaded = await prefetch.ready;
-    }
-    prefetch = null;
-    await goToPano(link.panoId, preloaded);
-    el('road').textContent = link.text || '';
-    stepCount++;
-    el('steps').textContent = stepCount;
-  } finally {
-    busy = false;
-  }
+  const { meta, texture, cursor } = nextTarget;
+  showPano(meta, texture, cursor);
+  stepCount++;
+  el('steps').textContent = stepCount;
+  busy = false;
 }
 
-// 予定ルートの方向 desiredHeading に最も近く、地下でないリンクを選ぶ
-function chooseForwardLink(links, desiredHeading) {
+// パノラマを描画し、次の描画対象の計画を開始する
+function showPano(meta, texture, cursor) {
+  currentMeta = meta;
+  panoHeading = meta.heading || 0;
+  routeCursor = cursor;
+  if (typeof meta.originalElevationAboveEgm96 === 'number') lastElevation = meta.originalElevationAboveEgm96;
+  el('progress').textContent = ((routeCursor / totalDistance) * 100).toFixed(0);
+  el('attribution').textContent = [meta.copyright, meta.date].filter(Boolean).join('  ');
+  sphere.material.map?.dispose();
+  sphere.material.map = texture;
+  sphere.material.needsUpdate = true;
+  aimForward();
+  planNext(); // 次の描画対象を計画（向き更新＋タイル先読み）。待たずに進む
+}
+
+// links を STEP_M 分辿って次の描画対象を決め、その方向を向いてタイルを先読みする
+async function planNext() {
+  const id = ++planId;
+  nextTarget = null;
+  const target = await walkAhead(currentMeta, routeCursor);
+  if (id !== planId) return; // 新しい計画が始まっていたら破棄
+  if (!target) {
+    currentHeading = routeBearingAt(routeCursor);
+    aimForward();
+    setStatus('ゴール／行き止まり');
+    return;
+  }
+  // 次に描画するパノラマの方向を正面にする
+  currentHeading = bearingDeg(
+    { lat: currentMeta.lat, lng: currentMeta.lng },
+    { lat: target.meta.lat, lng: target.meta.lng },
+  );
+  aimForward();
+  setStatus('走行中');
+  const texture = await buildPanoramaTexture(target.meta.panoId, target.meta);
+  if (id !== planId) {
+    texture.dispose();
+    return;
+  }
+  nextTarget = { meta: target.meta, cursor: target.cursor, texture };
+}
+
+// links を辿って STEP_M 以上進んだ地点のパノラマを返す（間引き）
+async function walkAhead(fromMeta, fromCursor) {
+  let meta = fromMeta;
+  let cursor = fromCursor;
+  let elevation = typeof fromMeta.originalElevationAboveEgm96 === 'number'
+    ? fromMeta.originalElevationAboveEgm96 : lastElevation;
+  let previous = { lat: meta.lat, lng: meta.lng };
+  let traveled = 0;
+
+  while (traveled < STEP_M) {
+    const link = chooseForwardLink(meta.links || [], routeBearingAt(cursor), elevation);
+    if (!link) break;
+    const nextMeta = await fetchMetadata(link.panoId);
+    const position = { lat: nextMeta.lat, lng: nextMeta.lng };
+    traveled += distanceM(previous, position);
+    cursor = projectOntoRoute(position, cursor);
+    if (typeof nextMeta.originalElevationAboveEgm96 === 'number') elevation = nextMeta.originalElevationAboveEgm96;
+    meta = nextMeta;
+    previous = position;
+  }
+  return meta === fromMeta ? null : { meta, cursor };
+}
+
+// ルート方向 desiredHeading に最も近く、地下でないリンクを選ぶ
+function chooseForwardLink(links, desiredHeading, elevationBaseline) {
   let best = null;
   let bestDiff = Infinity;
   for (const link of links) {
-    if (lastElevation !== null && typeof link.elevationAboveEgm96 === 'number' &&
-        link.elevationAboveEgm96 < lastElevation - ELEVATION_DROP_M) {
+    if (elevationBaseline !== null && typeof link.elevationAboveEgm96 === 'number' &&
+        link.elevationAboveEgm96 < elevationBaseline - ELEVATION_DROP_M) {
       continue; // 地下へのリンクは除外
     }
     const diff = angleDiff(link.heading, desiredHeading);
@@ -181,50 +236,6 @@ function chooseForwardLink(links, desiredHeading) {
     }
   }
   return bestDiff <= FORWARD_LIMIT_DEG ? best : null;
-}
-
-// パノラマを切り替える。preloaded があればメタ・テクスチャを再利用して即時切替
-async function goToPano(panoId, preloaded) {
-  const meta = preloaded?.meta || await fetchMetadata(panoId);
-  const texture = preloaded?.texture || await buildPanoramaTexture(panoId, meta);
-  applyPano(meta, texture);
-  prefetchNext();
-}
-
-// パノラマ・状態・向きを反映する
-function applyPano(meta, texture) {
-  panoHeading = meta.heading || 0;
-  currentLinks = meta.links || [];
-  if (typeof meta.originalElevationAboveEgm96 === 'number') lastElevation = meta.originalElevationAboveEgm96;
-  // 到達したパノラマの位置をルート上に投影して現在位置を前進させる
-  routeCursor = projectOntoRoute({ lat: meta.lat, lng: meta.lng }, routeCursor);
-  // 次に進むリンク（＝次に表示するパノラマ）を先に決め、その方向を正面にする
-  plannedLink = chooseForwardLink(currentLinks, routeBearingAt(routeCursor));
-  currentHeading = plannedLink ? plannedLink.heading : routeBearingAt(routeCursor);
-  el('progress').textContent = ((routeCursor / totalDistance) * 100).toFixed(0);
-  el('attribution').textContent = [meta.copyright, meta.date].filter(Boolean).join('  ');
-  sphere.material.map?.dispose();
-  sphere.material.map = texture;
-  sphere.material.needsUpdate = true;
-  aimForward();
-  setStatus('走行中');
-}
-
-// 次に進むパノラマのタイルをバックグラウンドで先読みしておく
-function prefetchNext() {
-  const link = plannedLink;
-  if (!link) {
-    prefetch = null;
-    return;
-  }
-  if (prefetch && prefetch.panoId === link.panoId) return; // 既に先読み中
-  const panoId = link.panoId;
-  const ready = (async () => {
-    const meta = await fetchMetadata(panoId);
-    const texture = await buildPanoramaTexture(panoId, meta);
-    return { meta, texture };
-  })();
-  prefetch = { panoId, ready };
 }
 
 function aimForward() {
@@ -296,10 +307,10 @@ function loadTile(panoId, zoom, x, y) {
 }
 
 // --- ルートの幾何計算 ---
-function buildCumulative(points) {
+function buildCumulative(pointList) {
   const list = [0];
-  for (let i = 1; i < points.length; i++) {
-    list[i] = list[i - 1] + distanceM(points[i - 1], points[i]);
+  for (let i = 1; i < pointList.length; i++) {
+    list[i] = list[i - 1] + distanceM(pointList[i - 1], pointList[i]);
   }
   return list;
 }
@@ -311,7 +322,7 @@ function positionAt(d) {
   while (i < cumulative.length - 1 && cumulative[i] < clamped) i++;
   const segment = cumulative[i] - cumulative[i - 1] || 1;
   const fraction = Math.min(1, Math.max(0, (clamped - cumulative[i - 1]) / segment));
-  return interpolate(points(i - 1), points(i), fraction);
+  return interpolate(routePath[i - 1], routePath[i], fraction);
 }
 
 // ルート上の距離 d での進行方位（少し先を先読み）
@@ -324,7 +335,7 @@ function projectOntoRoute(location, minDistance) {
   let bestDistance = minDistance;
   let bestError = Infinity;
   for (let i = 1; i < routePath.length; i++) {
-    if (cumulative[i] < minDistance - 5) continue; // すでに通過した区間は無視
+    if (cumulative[i] < minDistance - 5) continue;
     const projected = closestPointOnSegment(location, routePath[i - 1], routePath[i]);
     const distanceAlong = cumulative[i - 1] + projected.t * (cumulative[i] - cumulative[i - 1]);
     if (distanceAlong < minDistance - 5) continue;
@@ -349,8 +360,6 @@ function closestPointOnSegment(p, a, b) {
   t = Math.max(0, Math.min(1, t));
   return { t, point: interpolate(a, b, t) };
 }
-
-const points = (i) => routePath[i];
 
 function distanceM(a, b) {
   const R = 6371000;
