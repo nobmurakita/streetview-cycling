@@ -4,6 +4,13 @@ const path = require('path');
 const { WebSocketServer } = require('ws');
 const noble = require('@abandonware/noble');
 
+// .env から MAPS_API_KEY などを読み込む (Node 標準機能、追加ライブラリ不要)
+try {
+  process.loadEnvFile();
+} catch {
+  console.warn('.env が見つかりません (.env.example を参考に作成してください)');
+}
+
 const PORT = 3000;
 
 // Magene S014 は BLE 標準の Cycling Speed and Cadence (CSC) プロファイルを使用する
@@ -14,15 +21,43 @@ const CSC_MEASUREMENT = '2a5b';
 // 回転イベントがこの時間途切れたら停止とみなす (約20rpm相当)
 const STOP_TIMEOUT_MS = 3000;
 
-// --- HTTP: index.html を配信 ---
+// --- HTTP: 静的ファイルと設定を配信 ---
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.kml': 'application/vnd.google-earth.kml+xml; charset=utf-8',
+  '.kmz': 'application/vnd.google-earth.kmz',
+};
+
+// 配信対象は public/ 以下のみ。.env などルートのファイルは配信されない
+const PUBLIC_DIR = path.join(__dirname, 'public');
+
 const server = http.createServer((req, res) => {
-  fs.readFile(path.join(__dirname, 'index.html'), (error, data) => {
+  const urlPath = req.url === '/' ? '/index.html' : req.url.split('?')[0];
+
+  // /config.js は .env のキーをブラウザへ渡すため動的に生成する
+  if (urlPath === '/config.js') {
+    const key = process.env.MAPS_API_KEY || '';
+    res.writeHead(200, { 'Content-Type': MIME_TYPES['.js'] });
+    res.end(`window.MAPS_API_KEY = ${JSON.stringify(key)};\n`);
+    return;
+  }
+
+  const filePath = path.join(PUBLIC_DIR, path.normalize(urlPath));
+  // public/ の外へのアクセスを防ぐ
+  if (!filePath.startsWith(PUBLIC_DIR)) {
+    res.writeHead(403);
+    res.end('Forbidden');
+    return;
+  }
+  fs.readFile(filePath, (error, data) => {
     if (error) {
-      res.writeHead(500);
-      res.end('index.html を読み込めません');
+      res.writeHead(404);
+      res.end('Not Found');
       return;
     }
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.writeHead(200, { 'Content-Type': MIME_TYPES[path.extname(filePath)] || 'application/octet-stream' });
     res.end(data);
   });
 });

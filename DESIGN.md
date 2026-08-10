@@ -25,17 +25,32 @@
 
 ## ファイル構成
 
+静的配信は `public/` ディレクトリ以下のみを対象とする。`.env` や `server.js` など
+ルートのファイルは配信されない。
+
 | ファイル | 役割 | Git |
 |---|---|---|
-| server.js | 静的配信を複数ファイル対応に小改修 | 追跡 |
-| index.html | 現状のセンサー確認用ページ（残す） | 追跡 |
-| ride.html | Street View サイクリング本体（新規） | 追跡 |
-| config.example.js | API キー・経路のテンプレート | 追跡 |
-| jszip.min.js | KMZ 展開用ライブラリ（同梱） | 追跡 |
-| config.js | 実際の API キー・経路 | 除外 |
-| *.kml / *.kmz | 経路ファイル | 除外 |
+| server.js | 静的配信・キー注入・BLE・WebSocket | 追跡 |
+| public/index.html | 現状のセンサー確認用ページ（残す） | 追跡 |
+| public/ride.html | Street View サイクリング本体（新規） | 追跡 |
+| public/*.kml / public/*.kmz | 経路ファイル（ブラウザが fetch） | 追跡 |
+| .env.example | API キーのテンプレート | 追跡 |
+| .env | 実際の API キー（`MAPS_API_KEY`） | 除外 |
 
-API キーはクライアントに露出するため、`config.js` に置いて Git 除外し、リファラー制限で保護する。
+プロトタイプでは JSZip などのライブラリは CDN から読み込む（ローカル配信を前提とするため
+外部 CDN が利用できる）。経路ファイル（KML/KMZ）はコミットしてよい。
+
+### API キーの受け渡し
+
+Maps JS API はブラウザで動くため、キーは最終的にクライアントへ渡す必要がある。
+
+- `.env` の `MAPS_API_KEY` を `server.js` が起動時に読み込む（Node 標準の
+  `process.loadEnvFile()`、追加ライブラリ不要）。
+- `server.js` が `/config.js` を動的生成し、`window.MAPS_API_KEY` としてブラウザへ渡す。
+- ドットファイル（`.env` 等）は HTTP 配信しないようブロックする。
+- キーがブラウザに露出するのは仕様上避けられないため、実際の防御は
+  **HTTP リファラー制限**と **Quota 上限**で行う。`.env` 方式の利点はキーがリポジトリに
+  入らずサーバー側で一元管理できること。
 
 ## 経路ソースの抽象化
 
@@ -48,11 +63,12 @@ DirectionsService も KML/KMZ も、最終的に得たいものは同じ「緯�
    └ KmlLoader        : KML/KMZ ファイル → LineString の座標を抽出
 ```
 
-`config.js` でどちらを使うか選択する。
+プロトタイプでは経路定義は ride.html にベタ書きする。将来は複数ルートからの選択も検討するが、
+その際に置き場所（設定ファイル化など）を改めて考える。
 
 ```js
 // 例1: Directions で自動生成
-window.RIDE_ROUTE = {
+const RIDE_ROUTE = {
   type: 'directions',
   origin: { lat: 35.6812, lng: 139.7671 },
   destination: { lat: 35.6852, lng: 139.7528 },
@@ -60,7 +76,7 @@ window.RIDE_ROUTE = {
 };
 
 // 例2: Google マイマップで作った経路の KML / KMZ
-window.RIDE_ROUTE = {
+const RIDE_ROUTE = {
   type: 'kml',
   file: 'route.kmz',
 };
@@ -70,7 +86,7 @@ window.RIDE_ROUTE = {
 
 - **.kml**: `fetch` してテキストを `DOMParser` で解析。`<LineString>` の `<coordinates>` を抽出する。
 - **.kmz**: `fetch` して arraybuffer を JSZip で展開 → 中の `.kml` を取り出して同じ解析へ。
-  JSZip はローカルに同梱する（外部 CDN は使わない）。
+  JSZip はプロトタイプでは CDN から読み込む。
 
 ### 解析のポイント
 

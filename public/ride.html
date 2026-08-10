@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Street View サイクリング</title>
+<style>
+  html, body { margin: 0; height: 100%; }
+  #panorama { width: 100%; height: 100%; }
+  #message {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #222;
+    color: #fff;
+    font-family: sans-serif;
+    text-align: center;
+    padding: 2rem;
+  }
+</style>
+</head>
+<body>
+
+<div id="panorama"></div>
+<div id="message" hidden></div>
+
+<script src="/config.js"></script>
+<script>
+// ステップ2: キーが有効か・パノラマが描画されるかの確認用。固定地点を1枚表示する
+const TEST_LOCATION = { lat: 35.681236, lng: 139.767125 }; // 東京駅付近
+
+const messageEl = document.getElementById('message');
+
+if (!window.MAPS_API_KEY) {
+  showMessage('API キーが未設定です。.env に MAPS_API_KEY を設定してサーバーを再起動してください');
+} else {
+  loadMapsApi()
+    .then(showPanorama)
+    .catch((error) => showMessage(`Google Maps の読み込みに失敗しました: ${error.message}`));
+}
+
+function loadMapsApi() {
+  return new Promise((resolve, reject) => {
+    window.__onMapsReady = resolve;
+    const script = document.createElement('script');
+    script.src = `https://maps.googleapis.com/maps/api/js?key=${window.MAPS_API_KEY}&v=weekly&callback=__onMapsReady`;
+    script.async = true;
+    script.onerror = () => reject(new Error('スクリプトを読み込めません'));
+    document.head.appendChild(script);
+  });
+}
+
+function showPanorama() {
+  new google.maps.StreetViewPanorama(document.getElementById('panorama'), {
+    position: TEST_LOCATION,
+    pov: { heading: 0, pitch: 0 },
+    disableDefaultUI: true,
+  });
+}
+
+function showMessage(text) {
+  messageEl.textContent = text;
+  messageEl.hidden = false;
+}
+</script>
+
+</body>
+</html>
