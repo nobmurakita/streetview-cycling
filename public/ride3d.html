@@ -83,6 +83,7 @@ const LOOK_AHEAD_M = 20;        // ルート進行方向の先読み距離
 const ELEVATION_DROP_M = 10;    // これ以上低いリンクは地下とみなし除外
 const FORWARD_LIMIT_DEG = 120;  // ルート方向からこの角度以内のリンクだけ前進候補にする
 const KMH_PER_RPM = 0.275;      // rpm から速度への換算係数（センサー連動）
+const FADE_MS = 250;            // パノラマ切り替えのクロスフェード時間
 
 const el = (id) => document.getElementById(id);
 const canvas = el('view');
@@ -90,11 +91,20 @@ const canvas = el('view');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(75, 1, 0.1, 1100);
-const sphere = new THREE.Mesh(
-  new THREE.SphereGeometry(500, 60, 40).scale(-1, 1, 1),
-  new THREE.MeshBasicMaterial(),
-);
-scene.add(sphere);
+// クロスフェード用に天球を2つ用意する（現在表示中と、フェードインしてくる次のパノラマ）
+function makeSphere() {
+  const mesh = new THREE.Mesh(
+    new THREE.SphereGeometry(500, 60, 40).scale(-1, 1, 1),
+    // 半透明合成で重ねるため深度は無効化し、描画順（renderOrder）で前後を制御する
+    new THREE.MeshBasicMaterial({ transparent: true, depthTest: false, depthWrite: false }),
+  );
+  mesh.visible = false;
+  scene.add(mesh);
+  return mesh;
+}
+const spheres = [makeSphere(), makeSphere()];
+let activeIndex = 0;      // 現在表示中の天球
+let fade = null;          // 進行中のクロスフェード { outgoing, incoming, t }
 
 let routePath = null;
 let cumulative = null;
@@ -183,17 +193,46 @@ function stepForward() {
 
 // パノラマを描画し、次の描画対象の計画を開始する
 function showPano(target) {
+  // 進行中のフェードがあれば即座に完了させてから次を始める（高速走行時の重なり対策）
+  if (fade) {
+    fade.incoming.material.opacity = 1;
+    fade.outgoing.visible = false;
+    fade = null;
+  }
+
+  const oldLon = lon;
+  const outgoing = spheres[activeIndex];
+  const incoming = spheres[activeIndex ^ 1];
+
   currentMeta = target.meta;
   panoHeading = target.meta.heading || 0;
   routeCursor = target.cursor;
   if (typeof target.meta.originalElevationAboveEgm96 === 'number') lastElevation = target.meta.originalElevationAboveEgm96;
   el('progress').textContent = ((routeCursor / totalDistance) * 100).toFixed(0);
   el('attribution').textContent = [target.meta.copyright, target.meta.date].filter(Boolean).join('  ');
-  sphere.material.map?.dispose();
-  sphere.material.map = target.texture;
-  sphere.material.needsUpdate = true;
+
+  // 新パノラマを次の天球に載せる。以前の（2つ前の）テクスチャはここで破棄する
+  incoming.material.map?.dispose();
+  incoming.material.map = target.texture;
+  incoming.material.needsUpdate = true;
+  incoming.rotation.y = 0;
+  incoming.renderOrder = 1; // 上に重ねてフェードインさせる
+  incoming.visible = true;
+
   // 到着時の正面は先読み時に計算済み。表示と同時に適用し切替後の回転を防ぐ
   face(typeof target.facing === 'number' ? target.facing : currentHeading);
+  const newLon = lon;
+
+  if (outgoing.visible) {
+    // 旧天球は視点方位が変わった分だけ回転補正し、フェード中も同じ画を保つ
+    outgoing.rotation.y = toRad(newLon - oldLon);
+    outgoing.renderOrder = 0;
+    incoming.material.opacity = 0;
+    fade = { outgoing, incoming, t: 0 };
+  } else {
+    incoming.material.opacity = 1; // 初回はフェードなし
+  }
+  activeIndex ^= 1;
   planNext();
 }
 
@@ -470,10 +509,11 @@ function toDeg(rad) { return (rad * 180) / Math.PI; }
 // --- 描画ループ・操作 ---
 function animate(timestamp) {
   requestAnimationFrame(animate);
+  const dtMs = lastFrameTime === null ? 0 : timestamp - lastFrameTime;
 
   // 速度を距離に積分し、STEP_M 進むごとに次のパノラマへ自動で切り替える
   if (lastFrameTime !== null) {
-    pendingDistance += (speedKmh / 3.6) * ((timestamp - lastFrameTime) / 1000);
+    pendingDistance += (speedKmh / 3.6) * (dtMs / 1000);
     if (pendingDistance >= STEP_M) {
       if (nextTarget && !busy) {
         stepForward();
@@ -484,6 +524,18 @@ function animate(timestamp) {
     }
   }
   lastFrameTime = timestamp;
+
+  // クロスフェード：新天球の不透明度を 0→1 に上げ、旧天球の上に重ねて溶け込ませる
+  if (fade) {
+    fade.t += FADE_MS > 0 ? dtMs / FADE_MS : 1;
+    if (fade.t >= 1) {
+      fade.incoming.material.opacity = 1;
+      fade.outgoing.visible = false;
+      fade = null;
+    } else {
+      fade.incoming.material.opacity = fade.t;
+    }
+  }
   el('speed').textContent = speedKmh.toFixed(1);
   el('rpm').textContent = cadenceRpm.toFixed(0);
 
