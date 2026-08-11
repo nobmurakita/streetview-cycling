@@ -74,9 +74,10 @@ const RIDE_ROUTE = {
   destination: '35.6796,139.7580', // 内堀通り
   mode: 'driving',
 };
-const ZOOM = 4;                 // 中央の高解像タイルの zoom
-const BASE_ZOOM = 1;            // 全面に敷く低解像ベースの zoom（周辺・見回し用。本来は 2〜3）
-const CENTER_HALF_DEG = 25;     // 高解像にする中央領域の半角（正面 ±この角度を zoom で読む）
+const ZOOM = 3;                 // 中央の高解像タイルの zoom
+const BASE_ZOOM = 1;            // 前方に敷く低解像ベースの zoom
+const CENTER_HALF_DEG = 25;     // 高解像にする中央領域の半角
+const BASE_HALF_DEG = 90;       // ベースを敷く範囲の半角（前方180°。視点固定なので全球は描かない）
 const STEP_M = 20;              // 描画するパノラマの間隔（links を辿ってこの距離ごとに描画）
 const LOOK_AHEAD_M = 20;        // ルート進行方向の先読み距離
 const ELEVATION_DROP_M = 10;    // これ以上低いリンクは地下とみなし除外
@@ -266,32 +267,38 @@ function posOf(meta) {
 }
 
 // --- パノラマ描画 ---
-// ベースを全面に敷き、facing 方向の視野内だけ高解像タイルを読んでテクスチャを作る
+// 前方180°に低解像ベースを敷き、中央に高解像を重ねてテクスチャを作る（後方は描かない）
 async function buildPanoramaTexture(panoId, meta, facing) {
   const detail = tileGridOf(meta, ZOOM);
   const texCanvas = document.createElement('canvas');
   texCanvas.width = detail.levelWidth;
   texCanvas.height = detail.levelHeight;
   const ctx = texCanvas.getContext('2d');
-
-  // 低解像ベースを全面に敷く（見回し時に黒くならないように）
-  await drawScaledBase(ctx, panoId, meta, detail.levelWidth, detail.levelHeight);
-
-  // 正面中央の一部だけ高解像タイルを読む
   const lonCenter = facing - (meta.heading || 0) + headingOffset;
-  const jobs = [];
-  for (const { x, y } of windowTiles(detail.cols, detail.rows, lonCenter, CENTER_HALF_DEG)) {
-    jobs.push(
-      loadTile(panoId, detail.zoom, x, y)
-        .then((img) => ctx.drawImage(img, x * meta.tileWidth, y * meta.tileHeight))
-        .catch(() => {}),
-    );
-  }
-  await Promise.all(jobs);
+
+  // ベース → 中央高解像 の順に重ねる。視点固定で後方は見ないため全球は描かない
+  await drawTiles(ctx, panoId, meta, BASE_ZOOM, lonCenter, BASE_HALF_DEG, detail.levelWidth, detail.levelHeight);
+  await drawTiles(ctx, panoId, meta, ZOOM, lonCenter, CENTER_HALF_DEG, detail.levelWidth, detail.levelHeight);
 
   const texture = new THREE.CanvasTexture(texCanvas);
   texture.colorSpace = THREE.SRGBColorSpace;
   return texture;
+}
+
+// 指定 zoom のタイルを lonCenter±halfDeg の範囲だけ、キャンバス解像度に合わせて描く
+async function drawTiles(ctx, panoId, meta, zoom, lonCenter, halfDeg, canvasWidth, canvasHeight) {
+  const grid = tileGridOf(meta, zoom);
+  const tileW = canvasWidth / grid.cols;
+  const tileH = canvasHeight / grid.rows;
+  const jobs = [];
+  for (const { x, y } of windowTiles(grid.cols, grid.rows, lonCenter, halfDeg)) {
+    jobs.push(
+      loadTile(panoId, grid.zoom, x, y)
+        .then((img) => ctx.drawImage(img, x * tileW, y * tileH, tileW, tileH))
+        .catch(() => {}),
+    );
+  }
+  await Promise.all(jobs);
 }
 
 // 指定 zoom のタイル格子と解像度を求める
@@ -308,27 +315,6 @@ function tileGridOf(meta, zoom) {
     cols: Math.ceil(levelWidth / meta.tileWidth),
     rows: Math.ceil(levelHeight / meta.tileHeight),
   };
-}
-
-// 低解像ベースを全タイル読み、拡大して敷き詰める
-async function drawScaledBase(ctx, panoId, meta, targetWidth, targetHeight) {
-  const base = tileGridOf(meta, BASE_ZOOM);
-  const baseCanvas = document.createElement('canvas');
-  baseCanvas.width = base.levelWidth;
-  baseCanvas.height = base.levelHeight;
-  const baseCtx = baseCanvas.getContext('2d');
-  const jobs = [];
-  for (let y = 0; y < base.rows; y++) {
-    for (let x = 0; x < base.cols; x++) {
-      jobs.push(
-        loadTile(panoId, base.zoom, x, y)
-          .then((img) => baseCtx.drawImage(img, x * meta.tileWidth, y * meta.tileHeight))
-          .catch(() => {}),
-      );
-    }
-  }
-  await Promise.all(jobs);
-  ctx.drawImage(baseCanvas, 0, 0, targetWidth, targetHeight);
 }
 
 // lonCenter を中心に ±halfDeg の角度範囲に入るタイル座標を列挙する（横は 360° 折り返し）
