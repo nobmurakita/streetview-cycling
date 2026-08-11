@@ -83,7 +83,8 @@ const LOOK_AHEAD_M = 20;        // ルート進行方向の先読み距離
 const ELEVATION_DROP_M = 10;    // これ以上低いリンクは地下とみなし除外
 const FORWARD_LIMIT_DEG = 120;  // ルート方向からこの角度以内のリンクだけ前進候補にする
 const KMH_PER_RPM = 0.275;      // rpm から速度への換算係数（センサー連動）
-const FADE_MS = 250;            // パノラマ切り替えのクロスフェード時間
+const CROSSFADE_FRAC = 0.2;     // 1歩のうち末尾この割合だけ不透明度を重ねる（二重像が見える時間）
+const SWITCH_DOLLY = 20;        // 切り替えのクロスフェード中だけ添えるドリー量（天球の前後移動）
 
 const el = (id) => document.getElementById(id);
 const canvas = el('view');
@@ -103,8 +104,10 @@ function makeSphere() {
   return mesh;
 }
 const spheres = [makeSphere(), makeSphere()];
-let activeIndex = 0;      // 現在表示中の天球
-let fade = null;          // 進行中のクロスフェード { outgoing, incoming, t }
+let activeIndex = 0;      // 現在表示中の天球（もう一方は次の寄せ用）
+let curForward = { x: 1, z: 0 }; // 現在の進行方向（後退・寄せの軸）
+let nextArmed = false;    // 次の天球を配置して寄せを開始済みか
+let armPhase = 0;         // 寄せを開始した時点の phase（0..1）
 
 let routePath = null;
 let cumulative = null;
@@ -117,10 +120,9 @@ let panoHeading = 0;
 let lastElevation = null;
 let headingOffset = 180;
 
-let nextTarget = null;    // 次に描画するパノラマ { meta, cursor, texture }
+let nextTarget = null;    // 先読み済みの次パノラマ { meta, cursor, texture, facing }
 let planId = 0;           // 先読み計画の世代（古い計画を破棄する）
 let stepCount = 0;
-let busy = false;
 let lon = 0;
 let lat = 0;
 
@@ -170,69 +172,92 @@ async function start() {
     const first = await walkAhead(meta, cursor);
     const facing = first ? bearingDeg(posOf(meta), posOf(first.meta)) : routeBearingAt(cursor);
     const texture = await buildPanoramaTexture(panoId, meta, facing);
-    showPano({ meta, texture, cursor, facing });
+    showFirst({ meta, texture, cursor, facing });
     requestAnimationFrame(animate);
   } catch (error) {
     showFatal(`読み込みエラー: ${error.message}`);
   }
 }
 
-// スペース1回で、先読み済みの次の描画対象へ即時に切り替える
-function stepForward() {
-  if (busy) return;
+// スペースで手動前進：残り距離を埋めて次フレームでコミットさせる（デバッグ用）
+function manualStep() {
   if (!nextTarget) {
     setStatus('先を計算中…（少し待ってスペース）');
     return;
   }
-  busy = true;
-  showPano(nextTarget);
-  stepCount++;
-  el('steps').textContent = stepCount;
-  busy = false;
+  pendingDistance = STEP_M;
 }
 
-// パノラマを描画し、次の描画対象の計画を開始する
-function showPano(target) {
-  // 進行中のフェードがあれば即座に完了させてから次を始める（高速走行時の重なり対策）
-  if (fade) {
-    fade.incoming.material.opacity = 1;
-    fade.outgoing.visible = false;
-    fade = null;
-  }
+// lon から進行方向ベクトル（xz 平面）を求める
+function forwardOf(lonDeg) {
+  const t = toRad(lonDeg);
+  return { x: Math.cos(t), z: Math.sin(t) };
+}
 
-  const oldLon = lon;
-  const outgoing = spheres[activeIndex];
-  const incoming = spheres[activeIndex ^ 1];
-
+// 現在パノラマとしての状態・カメラ向きを反映する（初期表示と切替コミットで共用）
+function adoptCurrent(target) {
   currentMeta = target.meta;
   panoHeading = target.meta.heading || 0;
   routeCursor = target.cursor;
   if (typeof target.meta.originalElevationAboveEgm96 === 'number') lastElevation = target.meta.originalElevationAboveEgm96;
   el('progress').textContent = ((routeCursor / totalDistance) * 100).toFixed(0);
   el('attribution').textContent = [target.meta.copyright, target.meta.date].filter(Boolean).join('  ');
-
-  // 新パノラマを次の天球に載せる。以前の（2つ前の）テクスチャはここで破棄する
-  incoming.material.map?.dispose();
-  incoming.material.map = target.texture;
-  incoming.material.needsUpdate = true;
-  incoming.rotation.y = 0;
-  incoming.renderOrder = 1; // 上に重ねてフェードインさせる
-  incoming.visible = true;
-
-  // 到着時の正面は先読み時に計算済み。表示と同時に適用し切替後の回転を防ぐ
+  // 正面（次の描画対象への方位）は先読み時に計算済み。適用して進行方向を確定する
   face(typeof target.facing === 'number' ? target.facing : currentHeading);
-  const newLon = lon;
+  curForward = forwardOf(lon);
+}
 
-  if (outgoing.visible) {
-    // 旧天球は視点方位が変わった分だけ回転補正し、フェード中も同じ画を保つ
-    outgoing.rotation.y = toRad(newLon - oldLon);
-    outgoing.renderOrder = 0;
-    incoming.material.opacity = 0;
-    fade = { outgoing, incoming, t: 0 };
-  } else {
-    incoming.material.opacity = 1; // 初回はフェードなし
-  }
-  activeIndex ^= 1;
+// 初期パノラマを表示する（寄せなし）
+function showFirst(target) {
+  const s = spheres[activeIndex];
+  s.material.map?.dispose();
+  s.material.map = target.texture;
+  s.material.needsUpdate = true;
+  s.rotation.y = 0;
+  s.position.set(0, 0, 0);
+  s.renderOrder = 0;
+  s.material.opacity = 1;
+  s.visible = true;
+  adoptCurrent(target);
+  planNext();
+}
+
+// 先読み済みの次パノラマを、もう一方の天球に載せて前方に配置し寄せを開始する
+function armNext() {
+  const inc = spheres[activeIndex ^ 1];
+  inc.material.map?.dispose();            // 2つ前のテクスチャをここで破棄する
+  inc.material.map = nextTarget.texture;
+  inc.material.needsUpdate = true;
+  // 現在の正面と次パノラマの正面のズレを回転で補正し、camera lon 据え置きで整列させる
+  // 天球は scale(-1,1,1) で反転しており rotation.y の向きも反転するため符号に注意
+  // （headingOffset は両者で相殺されるため式に含めない）
+  const comp = (nextTarget.facing - (nextTarget.meta.heading || 0)) - (currentHeading - panoHeading);
+  inc.rotation.y = toRad(comp);
+  inc.renderOrder = 1;                    // 現在の天球の上に重ねる
+  inc.material.opacity = 0;
+  inc.visible = true;
+  armPhase = Math.min(pendingDistance, STEP_M) / STEP_M;
+  nextArmed = true;
+}
+
+// 寄せ切った次パノラマを現在パノラマへ確定する（カメラ向きを切替え、回転補正を同時に解除してスナップを消す）
+function commitNext() {
+  const target = nextTarget;
+  const oldIdx = activeIndex;
+  const newIdx = activeIndex ^ 1;
+  const inc = spheres[newIdx];
+  inc.material.opacity = 1;
+  inc.rotation.y = 0;
+  inc.position.set(0, 0, 0);
+  inc.renderOrder = 0;
+  spheres[oldIdx].visible = false;
+  activeIndex = newIdx;
+  nextTarget = null;
+  nextArmed = false;
+  stepCount++;
+  el('steps').textContent = stepCount;
+  // face() で camera lon を新正面へ。inc は rot0・pos0 に戻したので見た目は変わらない
+  adoptCurrent(target);
   planNext();
 }
 
@@ -510,32 +535,35 @@ function toDeg(rad) { return (rad * 180) / Math.PI; }
 function animate(timestamp) {
   requestAnimationFrame(animate);
   const dtMs = lastFrameTime === null ? 0 : timestamp - lastFrameTime;
-
-  // 速度を距離に積分し、STEP_M 進むごとに次のパノラマへ自動で切り替える
-  if (lastFrameTime !== null) {
-    pendingDistance += (speedKmh / 3.6) * (dtMs / 1000);
-    if (pendingDistance >= STEP_M) {
-      if (nextTarget && !busy) {
-        stepForward();
-        pendingDistance = 0;
-      } else {
-        pendingDistance = STEP_M; // 次が用意できるまで溜め込まずに待つ
-      }
-    }
-  }
   lastFrameTime = timestamp;
 
-  // クロスフェード：新天球の不透明度を 0→1 に上げ、旧天球の上に重ねて溶け込ませる
-  if (fade) {
-    fade.t += FADE_MS > 0 ? dtMs / FADE_MS : 1;
-    if (fade.t >= 1) {
-      fade.incoming.material.opacity = 1;
-      fade.outgoing.visible = false;
-      fade = null;
-    } else {
-      fade.incoming.material.opacity = fade.t;
-    }
+  // 速度を距離に積分（phase = pendingDistance / STEP_M が1歩の進捗）
+  pendingDistance += (speedKmh / 3.6) * (dtMs / 1000);
+  // 次パノラマが未準備なら手前で待機（溜め込まない）
+  if (!nextArmed && pendingDistance > STEP_M) pendingDistance = STEP_M;
+  // 次パノラマが用意でき次第、前方に配置して寄せを開始する
+  if (nextTarget && !nextArmed) armNext();
+
+  const phase = Math.min(pendingDistance, STEP_M) / STEP_M;
+  // 切り替え以外は静止（走行中の前進感は別エフェクトで検討）。
+  // クロスフェード中だけ、現在の天球を少し後退・次の天球を前方から少し寄せてドリーを添える。
+  if (nextArmed) {
+    const inc = spheres[activeIndex ^ 1];
+    const fadeStart = Math.max(armPhase, 1 - CROSSFADE_FRAC);
+    const denom = 1 - fadeStart || 1;
+    const w = Math.min(1, Math.max(0, (phase - fadeStart) / denom)); // クロスフェード進捗 0→1
+    inc.material.opacity = w;
+    spheres[activeIndex].position.set(-curForward.x * w * SWITCH_DOLLY, 0, -curForward.z * w * SWITCH_DOLLY);
+    inc.position.set(curForward.x * (1 - w) * SWITCH_DOLLY, 0, curForward.z * (1 - w) * SWITCH_DOLLY);
+  } else {
+    spheres[activeIndex].position.set(0, 0, 0);
   }
+  // 1歩ぶん進み、次が寄せ切れていれば確定（残りは次の歩へ持ち越し）
+  if (pendingDistance >= STEP_M && nextArmed) {
+    commitNext();
+    pendingDistance -= STEP_M;
+  }
+
   el('speed').textContent = speedKmh.toFixed(1);
   el('rpm').textContent = cadenceRpm.toFixed(0);
 
@@ -569,7 +597,7 @@ function setupInteraction() {
   window.addEventListener('keydown', (event) => {
     if (event.code === 'Space' && !event.repeat) {
       event.preventDefault();
-      stepForward();
+      manualStep();
     }
     if (event.code === 'ArrowLeft') { headingOffset -= 5; aimForward(); }
     if (event.code === 'ArrowRight') { headingOffset += 5; aimForward(); }
