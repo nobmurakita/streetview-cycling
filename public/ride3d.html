@@ -74,7 +74,9 @@ const RIDE_ROUTE = {
   destination: '35.6796,139.7580', // 内堀通り
   mode: 'driving',
 };
-const ZOOM = 2;                 // パノラマ画質（開発中は 2 でタイル消費を抑える。通常 3 / 高画質 4）
+const ZOOM = 4;                 // 中央の高解像タイルの zoom
+const BASE_ZOOM = 1;            // 全面に敷く低解像ベースの zoom（周辺・見回し用。本来は 2〜3）
+const CENTER_HALF_DEG = 25;     // 高解像にする中央領域の半角（正面 ±この角度を zoom で読む）
 const STEP_M = 20;              // 描画するパノラマの間隔（links を辿ってこの距離ごとに描画）
 const LOOK_AHEAD_M = 20;        // ルート進行方向の先読み距離
 const ELEVATION_DROP_M = 10;    // これ以上低いリンクは地下とみなし除外
@@ -133,10 +135,10 @@ async function start() {
     }
     const meta = await fetchMetadata(panoId);
     const cursor = projectOntoRoute(posOf(meta), 0);
-    const texture = await buildPanoramaTexture(panoId, meta);
-    // 初期表示の正面も先に計算しておき、表示後の回転を防ぐ
+    // 初期表示の正面を先に求め、その向きの視野タイルを読む
     const first = await walkAhead(meta, cursor);
     const facing = first ? bearingDeg(posOf(meta), posOf(first.meta)) : routeBearingAt(cursor);
+    const texture = await buildPanoramaTexture(panoId, meta, facing);
     showPano({ meta, texture, cursor, facing });
     animate();
   } catch (error) {
@@ -192,7 +194,7 @@ async function planNext() {
   const after = await walkAhead(target.meta, target.cursor);
   if (id !== planId) return;
   const facing = after ? bearingDeg(posOf(target.meta), posOf(after.meta)) : routeBearingAt(target.cursor);
-  const texture = await buildPanoramaTexture(target.meta.panoId, target.meta);
+  const texture = await buildPanoramaTexture(target.meta.panoId, target.meta, facing);
   if (id !== planId) {
     texture.dispose();
     return;
@@ -264,36 +266,88 @@ function posOf(meta) {
 }
 
 // --- パノラマ描画 ---
-// パノラマ全タイルを取得して球体テクスチャを作って返す（貼り付けはしない）
-async function buildPanoramaTexture(panoId, meta) {
-  const maxZoom = Math.round(Math.log2(meta.imageWidth / meta.tileWidth));
-  const zoom = Math.min(ZOOM, maxZoom);
-  const scale = Math.pow(2, maxZoom - zoom);
-  const levelWidth = Math.ceil(meta.imageWidth / scale);
-  const levelHeight = Math.ceil(meta.imageHeight / scale);
-  const cols = Math.ceil(levelWidth / meta.tileWidth);
-  const rows = Math.ceil(levelHeight / meta.tileHeight);
-
+// ベースを全面に敷き、facing 方向の視野内だけ高解像タイルを読んでテクスチャを作る
+async function buildPanoramaTexture(panoId, meta, facing) {
+  const detail = tileGridOf(meta, ZOOM);
   const texCanvas = document.createElement('canvas');
-  texCanvas.width = levelWidth;
-  texCanvas.height = levelHeight;
+  texCanvas.width = detail.levelWidth;
+  texCanvas.height = detail.levelHeight;
   const ctx = texCanvas.getContext('2d');
 
+  // 低解像ベースを全面に敷く（見回し時に黒くならないように）
+  await drawScaledBase(ctx, panoId, meta, detail.levelWidth, detail.levelHeight);
+
+  // 正面中央の一部だけ高解像タイルを読む
+  const lonCenter = facing - (meta.heading || 0) + headingOffset;
   const jobs = [];
-  for (let y = 0; y < rows; y++) {
-    for (let x = 0; x < cols; x++) {
-      jobs.push(
-        loadTile(panoId, zoom, x, y)
-          .then((img) => ctx.drawImage(img, x * meta.tileWidth, y * meta.tileHeight))
-          .catch(() => {}),
-      );
-    }
+  for (const { x, y } of windowTiles(detail.cols, detail.rows, lonCenter, CENTER_HALF_DEG)) {
+    jobs.push(
+      loadTile(panoId, detail.zoom, x, y)
+        .then((img) => ctx.drawImage(img, x * meta.tileWidth, y * meta.tileHeight))
+        .catch(() => {}),
+    );
   }
   await Promise.all(jobs);
 
   const texture = new THREE.CanvasTexture(texCanvas);
   texture.colorSpace = THREE.SRGBColorSpace;
   return texture;
+}
+
+// 指定 zoom のタイル格子と解像度を求める
+function tileGridOf(meta, zoom) {
+  const maxZoom = Math.round(Math.log2(meta.imageWidth / meta.tileWidth));
+  const z = Math.min(zoom, maxZoom);
+  const scale = Math.pow(2, maxZoom - z);
+  const levelWidth = Math.ceil(meta.imageWidth / scale);
+  const levelHeight = Math.ceil(meta.imageHeight / scale);
+  return {
+    zoom: z,
+    levelWidth,
+    levelHeight,
+    cols: Math.ceil(levelWidth / meta.tileWidth),
+    rows: Math.ceil(levelHeight / meta.tileHeight),
+  };
+}
+
+// 低解像ベースを全タイル読み、拡大して敷き詰める
+async function drawScaledBase(ctx, panoId, meta, targetWidth, targetHeight) {
+  const base = tileGridOf(meta, BASE_ZOOM);
+  const baseCanvas = document.createElement('canvas');
+  baseCanvas.width = base.levelWidth;
+  baseCanvas.height = base.levelHeight;
+  const baseCtx = baseCanvas.getContext('2d');
+  const jobs = [];
+  for (let y = 0; y < base.rows; y++) {
+    for (let x = 0; x < base.cols; x++) {
+      jobs.push(
+        loadTile(panoId, base.zoom, x, y)
+          .then((img) => baseCtx.drawImage(img, x * meta.tileWidth, y * meta.tileHeight))
+          .catch(() => {}),
+      );
+    }
+  }
+  await Promise.all(jobs);
+  ctx.drawImage(baseCanvas, 0, 0, targetWidth, targetHeight);
+}
+
+// lonCenter を中心に ±halfDeg の角度範囲に入るタイル座標を列挙する（横は 360° 折り返し）
+function windowTiles(cols, rows, lonCenter, halfDeg) {
+  const halfU = halfDeg / 360;
+  const halfV = halfDeg / 180;
+  const uCenter = (((lonCenter % 360) + 360) % 360) / 360;
+  const vCenter = 0.5; // 正面は水平（lat 0）
+  // 上限・下限とも floor にして中心の左右・上下に偏りが出ないようにする
+  const xMin = Math.floor((uCenter - halfU) * cols);
+  const xMax = Math.floor((uCenter + halfU) * cols);
+  const yMin = Math.max(0, Math.floor((vCenter - halfV) * rows));
+  const yMax = Math.min(rows - 1, Math.floor((vCenter + halfV) * rows));
+  const tiles = [];
+  for (let xi = xMin; xi <= xMax; xi++) {
+    const x = ((xi % cols) + cols) % cols;
+    for (let y = yMin; y <= yMax; y++) tiles.push({ x, y });
+  }
+  return tiles;
 }
 
 // --- サーバー API ---
