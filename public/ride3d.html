@@ -200,25 +200,30 @@ async function planNext() {
   nextTarget = { meta: target.meta, cursor: target.cursor, texture, facing };
 }
 
-// links を辿って STEP_M 以上進んだ地点のパノラマを返す（間引き）
+// links を辿り、累積距離が STEP_M に最も近いパノラマを返す（間引き）
 async function walkAhead(fromMeta, fromCursor) {
   let meta = fromMeta;
   let cursor = fromCursor;
   let elevation = typeof fromMeta.originalElevationAboveEgm96 === 'number'
     ? fromMeta.originalElevationAboveEgm96 : lastElevation;
-  let previous = { lat: meta.lat, lng: meta.lng };
+  let previous = posOf(meta);
   let traveled = 0;
+  let hops = 0;
 
   while (traveled < STEP_M) {
     const link = chooseForwardLink(meta.links || [], routeBearingAt(cursor), elevation);
     if (!link) break;
     const nextMeta = await fetchMetadata(link.panoId);
-    const position = { lat: nextMeta.lat, lng: nextMeta.lng };
-    traveled += distanceM(previous, position);
+    const position = posOf(nextMeta);
+    const nextTraveled = traveled + distanceM(previous, position);
+    // 1歩は必ず進む。2歩目以降は、手前で止まる方が STEP_M に近ければそこで確定
+    if (hops >= 1 && Math.abs(traveled - STEP_M) < Math.abs(nextTraveled - STEP_M)) break;
+    traveled = nextTraveled;
     cursor = projectOntoRoute(position, cursor);
     if (typeof nextMeta.originalElevationAboveEgm96 === 'number') elevation = nextMeta.originalElevationAboveEgm96;
     meta = nextMeta;
     previous = position;
+    hops++;
   }
   return meta === fromMeta ? null : { meta, cursor };
 }
