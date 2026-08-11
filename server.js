@@ -18,8 +18,12 @@ const PORT = 3000;
 const CSC_SERVICE = '1816';
 const CSC_MEASUREMENT = '2a5b';
 
-// 回転イベントがこの時間途切れたら停止とみなす (約20rpm相当)
+// 回転が実時間でこの時間途切れたら停止（0）とみなす
 const STOP_TIMEOUT_MS = 3000;
+// これより長く通知が途切れたら BLE の一時的な途切れとみなし、停止判定しない
+const KEEPALIVE_TIMEOUT_MS = 2000;
+// 1通知あたりの回転数差分の上限。これを超える差分はリセット/誤受信とみなす
+const MAX_REV_DIFF = 100;
 
 // --- HTTP: 静的ファイルと設定を配信 ---
 const MIME_TYPES = {
@@ -273,6 +277,9 @@ noble.on('discover', async (peripheral) => {
 
     peripheral.once('disconnect', () => {
       prevCrank = null;
+      lastRotationTime = 0;
+      lastNotifyTime = 0;
+      notifyGapLogged = false;
       reportStatus('切断されました。再接続します…');
       startScanning();
     });
@@ -287,8 +294,17 @@ noble.on('discover', async (peripheral) => {
 //   flags: uint8 (bit0: 車輪回転データあり, bit1: クランク回転データあり)
 //   [車輪] 累積回転数: uint32, 最終イベント時刻: uint16 (1/1024秒単位)
 //   [クランク] 累積回転数: uint16, 最終イベント時刻: uint16 (1/1024秒単位)
-let prevCrank = null;
-let lastEventTimestamp = 0;
+let prevCrank = null;       // { rev, eventTime }（生の uint16）
+let lastRotationTime = 0;   // 最後に回転が進んだ実時刻（停止判定用）
+let lastNotifyTime = 0;     // 最後に通知を受けた実時刻（キープアライブ判定用）
+let notifyGapLogged = false; // 通知途切れ（BLE ギャップ）をログ済みか
+
+// ログ用の時刻文字列（HH:MM:SS.mmm）
+function timeStr(ms) {
+  const d = new Date(ms);
+  const pad = (n, w = 2) => String(n).padStart(w, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`;
+}
 
 function onMeasurement(data) {
   const flags = data.readUInt8(0);
@@ -297,29 +313,48 @@ function onMeasurement(data) {
   if (!hasCrankData) return;
 
   const offset = hasWheelData ? 7 : 1;
-  const revolutions = data.readUInt16LE(offset);
-  const eventTime = data.readUInt16LE(offset + 2);
-  updateCadence(revolutions, eventTime);
+  updateCadence(data.readUInt16LE(offset), data.readUInt16LE(offset + 2));
 }
 
+// 回転が進むたびに、その1回転の dt から瞬間 rpm を求めて即配信する
 function updateCadence(revolutions, eventTime) {
+  const now = Date.now();
+  lastNotifyTime = now; // 通知が来た＝センサーと BLE が生存（dRev=0 も含む）
+  if (notifyGapLogged) {
+    console.log(`[${timeStr(now)}][keepalive] 通知復帰`);
+    notifyGapLogged = false;
+  }
   if (prevCrank !== null) {
-    // 値は uint16 でロールオーバーするため差分も uint16 に丸める
-    const revDiff = (revolutions - prevCrank.revolutions) & 0xffff;
+    // uint16 のロールオーバーは差分を & 0xffff で丸めれば正しく求まる
+    const revDiff = (revolutions - prevCrank.rev) & 0xffff;
     const timeDiff = (eventTime - prevCrank.eventTime) & 0xffff;
-    if (revDiff > 0 && timeDiff > 0) {
+    if (revDiff > 0) {
+      console.log(`[${timeStr(now)}][sensor] rev=${revolutions} ev=${eventTime} dRev=${revDiff} dt=${timeDiff}`);
+    }
+    if (revDiff > 0 && revDiff <= MAX_REV_DIFF && timeDiff > 0) {
       const rpm = (revDiff * 1024 * 60) / timeDiff;
+      lastRotationTime = now;
+      console.log(`[${timeStr(now)}][rpm] ${rpm.toFixed(1)} (dRev=${revDiff} dt=${timeDiff})`);
       broadcast({ type: 'cadence', rpm });
-      lastEventTimestamp = Date.now();
     }
   }
-  prevCrank = { revolutions, eventTime };
+  prevCrank = { rev: revolutions, eventTime };
 }
 
-// 回転が止まると同じ値の通知が続くだけなので、途切れを検出して 0 を送る
+// 通知は来ている（センサー生存）のに回転が STOP_TIMEOUT 無ければ停止（0）にする。
+// 通知そのものが途切れている（BLE の一時的な途切れ）場合は停止にせず直前値を保持する。
 setInterval(() => {
-  if (lastEventTimestamp && Date.now() - lastEventTimestamp > STOP_TIMEOUT_MS) {
-    broadcast({ type: 'cadence', rpm: 0 });
-    lastEventTimestamp = 0;
+  const now = Date.now();
+  // 通知が途切れた（BLE ギャップ）＝キープアライブ喪失を検知
+  if (lastNotifyTime && now - lastNotifyTime >= KEEPALIVE_TIMEOUT_MS && !notifyGapLogged) {
+    console.log(`[${timeStr(now)}][keepalive] 通知途切れ（BLE ギャップ検知・停止判定を保留）`);
+    notifyGapLogged = true;
   }
-}, 1000);
+  if (lastRotationTime &&
+      now - lastRotationTime > STOP_TIMEOUT_MS &&
+      now - lastNotifyTime < KEEPALIVE_TIMEOUT_MS) {
+    lastRotationTime = 0;
+    console.log(`[${timeStr(now)}][rpm] 0.0 (停止)`);
+    broadcast({ type: 'cadence', rpm: 0 });
+  }
+}, 200);

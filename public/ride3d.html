@@ -47,10 +47,10 @@
 
 <canvas id="view"></canvas>
 <div id="overlay">
-  <div><b id="progress">0</b>% ・ <span id="steps">0</span>歩</div>
+  <div><b id="speed">0.0</b> km/h ・ <b id="rpm">0</b> rpm ・ <span id="progress">0</span>% ・ <span id="steps">0</span>歩</div>
   <div>方位補正 <span id="offset">-</span>°（進行 <span id="dir">-</span>° / 画像 <span id="pano">-</span>°）</div>
   <div id="status">準備中…</div>
-  <div class="hint">スペース: 前進 ／ ドラッグ: 見回し ／ ← →: 向き補正</div>
+  <div class="hint">センサーの速度で自動前進 ／ スペース: 手動前進 ／ ← →: 向き補正</div>
 </div>
 <div id="attribution"></div>
 <div id="message" hidden></div>
@@ -82,6 +82,7 @@ const STEP_M = 20;              // 描画するパノラマの間隔（links を
 const LOOK_AHEAD_M = 20;        // ルート進行方向の先読み距離
 const ELEVATION_DROP_M = 10;    // これ以上低いリンクは地下とみなし除外
 const FORWARD_LIMIT_DEG = 120;  // ルート方向からこの角度以内のリンクだけ前進候補にする
+const KMH_PER_RPM = 0.275;      // rpm から速度への換算係数（センサー連動）
 
 const el = (id) => document.getElementById(id);
 const canvas = el('view');
@@ -113,10 +114,29 @@ let busy = false;
 let lon = 0;
 let lat = 0;
 
+let cadenceRpm = 0;       // センサーから受信した現在ケイデンス
+let speedKmh = 0;         // それを換算した現在速度
+let pendingDistance = 0;  // まだパノラマ切替に反映していない走行距離
+let lastFrameTime = null;
+
 resize();
 window.addEventListener('resize', resize);
 setupInteraction();
+connectSensor();
 start();
+
+// センサーの rpm を WebSocket で受信し、速度に換算する
+function connectSensor() {
+  const ws = new WebSocket(`ws://${location.host}`);
+  ws.addEventListener('message', (event) => {
+    const message = JSON.parse(event.data);
+    if (message.type === 'cadence') {
+      cadenceRpm = message.rpm;
+      speedKmh = message.rpm * KMH_PER_RPM;
+    }
+  });
+  ws.addEventListener('close', () => setTimeout(connectSensor, 2000));
+}
 
 async function start() {
   try {
@@ -141,7 +161,7 @@ async function start() {
     const facing = first ? bearingDeg(posOf(meta), posOf(first.meta)) : routeBearingAt(cursor);
     const texture = await buildPanoramaTexture(panoId, meta, facing);
     showPano({ meta, texture, cursor, facing });
-    animate();
+    requestAnimationFrame(animate);
   } catch (error) {
     showFatal(`読み込みエラー: ${error.message}`);
   }
@@ -448,8 +468,25 @@ function toRad(deg) { return (deg * Math.PI) / 180; }
 function toDeg(rad) { return (rad * 180) / Math.PI; }
 
 // --- 描画ループ・操作 ---
-function animate() {
+function animate(timestamp) {
   requestAnimationFrame(animate);
+
+  // 速度を距離に積分し、STEP_M 進むごとに次のパノラマへ自動で切り替える
+  if (lastFrameTime !== null) {
+    pendingDistance += (speedKmh / 3.6) * ((timestamp - lastFrameTime) / 1000);
+    if (pendingDistance >= STEP_M) {
+      if (nextTarget && !busy) {
+        stepForward();
+        pendingDistance = 0;
+      } else {
+        pendingDistance = STEP_M; // 次が用意できるまで溜め込まずに待つ
+      }
+    }
+  }
+  lastFrameTime = timestamp;
+  el('speed').textContent = speedKmh.toFixed(1);
+  el('rpm').textContent = cadenceRpm.toFixed(0);
+
   const phi = THREE.MathUtils.degToRad(90 - lat);
   const theta = THREE.MathUtils.degToRad(lon);
   camera.lookAt(
