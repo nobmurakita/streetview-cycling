@@ -132,8 +132,12 @@ async function start() {
       return;
     }
     const meta = await fetchMetadata(panoId);
+    const cursor = projectOntoRoute(posOf(meta), 0);
     const texture = await buildPanoramaTexture(panoId, meta);
-    showPano(meta, texture, projectOntoRoute({ lat: meta.lat, lng: meta.lng }, 0));
+    // 初期表示の正面も先に計算しておき、表示後の回転を防ぐ
+    const first = await walkAhead(meta, cursor);
+    const facing = first ? bearingDeg(posOf(meta), posOf(first.meta)) : routeBearingAt(cursor);
+    showPano({ meta, texture, cursor, facing });
     animate();
   } catch (error) {
     showFatal(`読み込みエラー: ${error.message}`);
@@ -148,53 +152,52 @@ function stepForward() {
     return;
   }
   busy = true;
-  const { meta, texture, cursor } = nextTarget;
-  showPano(meta, texture, cursor);
+  showPano(nextTarget);
   stepCount++;
   el('steps').textContent = stepCount;
   busy = false;
 }
 
 // パノラマを描画し、次の描画対象の計画を開始する
-function showPano(meta, texture, cursor) {
-  currentMeta = meta;
-  panoHeading = meta.heading || 0;
-  routeCursor = cursor;
-  if (typeof meta.originalElevationAboveEgm96 === 'number') lastElevation = meta.originalElevationAboveEgm96;
+function showPano(target) {
+  currentMeta = target.meta;
+  panoHeading = target.meta.heading || 0;
+  routeCursor = target.cursor;
+  if (typeof target.meta.originalElevationAboveEgm96 === 'number') lastElevation = target.meta.originalElevationAboveEgm96;
   el('progress').textContent = ((routeCursor / totalDistance) * 100).toFixed(0);
-  el('attribution').textContent = [meta.copyright, meta.date].filter(Boolean).join('  ');
+  el('attribution').textContent = [target.meta.copyright, target.meta.date].filter(Boolean).join('  ');
   sphere.material.map?.dispose();
-  sphere.material.map = texture;
+  sphere.material.map = target.texture;
   sphere.material.needsUpdate = true;
-  aimForward();
-  planNext(); // 次の描画対象を計画（向き更新＋タイル先読み）。待たずに進む
+  // 到着時の正面は先読み時に計算済み。表示と同時に適用し切替後の回転を防ぐ
+  face(typeof target.facing === 'number' ? target.facing : currentHeading);
+  planNext();
 }
 
-// links を STEP_M 分辿って次の描画対象を決め、その方向を向いてタイルを先読みする
+// links を STEP_M 分辿って次の描画対象を決める。到着時の正面も先読みして持たせる
 async function planNext() {
   const id = ++planId;
   nextTarget = null;
   const target = await walkAhead(currentMeta, routeCursor);
   if (id !== planId) return; // 新しい計画が始まっていたら破棄
   if (!target) {
-    currentHeading = routeBearingAt(routeCursor);
-    aimForward();
+    face(routeBearingAt(routeCursor));
     setStatus('ゴール／行き止まり');
     return;
   }
-  // 次に描画するパノラマの方向を正面にする
-  currentHeading = bearingDeg(
-    { lat: currentMeta.lat, lng: currentMeta.lng },
-    { lat: target.meta.lat, lng: target.meta.lng },
-  );
-  aimForward();
+  // 現在地の正面は「次に描画するパノラマ」の方向
+  face(bearingDeg(posOf(currentMeta), posOf(target.meta)));
   setStatus('走行中');
+  // 次の対象に着いたとき向くべき方向（その先の対象への方位）を先に求めておく
+  const after = await walkAhead(target.meta, target.cursor);
+  if (id !== planId) return;
+  const facing = after ? bearingDeg(posOf(target.meta), posOf(after.meta)) : routeBearingAt(target.cursor);
   const texture = await buildPanoramaTexture(target.meta.panoId, target.meta);
   if (id !== planId) {
     texture.dispose();
     return;
   }
-  nextTarget = { meta: target.meta, cursor: target.cursor, texture };
+  nextTarget = { meta: target.meta, cursor: target.cursor, texture, facing };
 }
 
 // links を辿って STEP_M 以上進んだ地点のパノラマを返す（間引き）
@@ -244,6 +247,15 @@ function aimForward() {
   el('offset').textContent = headingOffset;
   el('dir').textContent = Math.round(currentHeading);
   el('pano').textContent = Math.round(panoHeading);
+}
+
+function face(heading) {
+  currentHeading = heading;
+  aimForward();
+}
+
+function posOf(meta) {
+  return { lat: meta.lat, lng: meta.lng };
 }
 
 // --- パノラマ描画 ---
