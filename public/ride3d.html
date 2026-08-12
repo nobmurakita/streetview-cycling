@@ -103,7 +103,10 @@ const KMH_PER_RPM = 0.275;      // rpm から速度への換算係数（セン�
 const CROSSFADE_FRAC = 0.2;     // 1歩のうち末尾この割合だけ不透明度を重ねる（二重像が見える時間）
 const SWITCH_DOLLY = 20;        // 切り替えのクロスフェード中だけ添えるドリー量（天球の前後移動）
 const GOAL_EPS_M = 1;           // 次パノラマが経路上でこの距離以上進まなければ終端とみなし前進を止める
-const MINIMAP_ZOOM = 17;        // ミニマップ（Google Map）のズーム
+const MINIMAP_ZOOM = 17;        // ミニマップ（Google Map）の初期ズーム
+const MINIMAP_ZOOM_MIN = 3;     // ホイールズームの下限
+const MINIMAP_ZOOM_MAX = 21;    // ホイールズームの上限
+const MINIMAP_ZOOM_SENSITIVITY = 0.01; // スクロール量(px)あたりのズーム変化（大きいほど敏感）
 const MINIMAP_UPDATE_MS = 120;  // ミニマップの更新間隔（毎フレームは重いので間引く）
 const MINIMAP_MAP_ID = 'DEMO_MAP_ID'; // Advanced Marker に必要な Map ID（本番は独自 ID 推奨）
 
@@ -157,6 +160,8 @@ let minimap = null;       // Google Map インスタンス
 let riderMarker = null;   // 現在地マーカー（進行方向の矢印）
 let riderInner = null;    // 現在地アイコンの矢印要素（回転を更新して使い回す）
 let minimapAccum = 0;     // ミニマップ更新の間引き用タイマー
+let minimapZoom = MINIMAP_ZOOM; // 現在のミニマップズーム（ホイールで増減）
+let minimapCenter = null; // 直近の中心（現在地）。ホイールズーム時の moveCamera に使う
 
 resize();
 window.addEventListener('resize', resize);
@@ -725,10 +730,20 @@ async function initMinimap() {
     zoom: MINIMAP_ZOOM,
     mapId: MINIMAP_MAP_ID,
     disableDefaultUI: true,
-    gestureHandling: 'none',
+    gestureHandling: 'none', // ネイティブ操作は無効。ホイールは自前で拾い中心維持のままズーム
     keyboardShortcuts: false,
     clickableIcons: false,
   });
+  // ホイールで現在地を中心に保ったままズーム（native のカーソル中心ズームを使わない）
+  // スクロール量に比例させ、moveCamera で中心+ズームを即時反映（アニメーション無し＝暴れない）
+  el('minimap').addEventListener('wheel', (event) => {
+    event.preventDefault();
+    let dy = event.deltaY;
+    if (event.deltaMode === 1) dy *= 16;                  // 行単位 → px 換算
+    else if (event.deltaMode === 2) dy *= window.innerHeight; // ページ単位 → px 換算
+    minimapZoom = Math.max(MINIMAP_ZOOM_MIN, Math.min(MINIMAP_ZOOM_MAX, minimapZoom - dy * MINIMAP_ZOOM_SENSITIVITY));
+    minimap.moveCamera({ center: minimapCenter || minimap.getCenter(), zoom: minimapZoom });
+  }, { passive: false });
   new google.maps.Polyline({
     map: minimap, path: routePath,
     strokeColor: '#3399ff', strokeOpacity: 0.9, strokeWeight: 4,
@@ -744,7 +759,9 @@ async function initMinimap() {
 // 現在地を中心に据え、マーカー位置と進行方向を更新する
 function updateMinimap(center, headingDeg) {
   if (!minimap) return;
-  minimap.setCenter(center);
+  minimapCenter = center;
+  // 中心とズームをアニメーション無しで一括即時反映（setCenter/setZoom の暴れを避ける）
+  minimap.moveCamera({ center, zoom: minimapZoom });
   riderMarker.position = center;
   riderInner.style.transform = `translate(-50%,-50%) rotate(${headingDeg}deg)`;
 }
