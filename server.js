@@ -52,6 +52,13 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  // Maps JavaScript API 用にキーをブラウザへ渡す（ミニマップ表示に必要）
+  if (urlPath === '/config.js') {
+    res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+    res.end(`window.MAPS_API_KEY = ${JSON.stringify(process.env.MAPS_API_KEY || '')};`);
+    return;
+  }
+
   const filePath = path.join(PUBLIC_DIR, path.normalize(urlPath));
   // public/ の外へのアクセスを防ぐ
   if (!filePath.startsWith(PUBLIC_DIR)) {

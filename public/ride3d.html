@@ -30,6 +30,19 @@
     font-family: sans-serif;
     font-size: 0.7rem;
   }
+  #minimap {
+    position: fixed;
+    top: 0.5rem;
+    right: 0.5rem;
+    width: 200px;
+    height: 200px;
+    border: 1px solid rgba(255, 255, 255, 0.4);
+    border-radius: 6px;
+    overflow: hidden;
+    z-index: 5;
+  }
+  /* Google Maps は渡した要素の position を relative に上書きするため、内側要素に描画する */
+  #minimap-map { width: 100%; height: 100%; }
   #message:not([hidden]) {
     position: fixed;
     inset: 0;
@@ -53,6 +66,7 @@
   <div id="status">準備中…</div>
   <div class="hint">センサーの速度で自動前進 ／ スペース: 手動前進 ／ ← →: 向き補正</div>
 </div>
+<div id="minimap"><div id="minimap-map"></div></div>
 <div id="attribution"></div>
 <div id="message" hidden></div>
 
@@ -65,6 +79,8 @@ function showFatal(text) {
   m.hidden = false;
 }
 </script>
+
+<script src="/config.js"></script>
 
 <script type="module">
 import * as THREE from 'https://unpkg.com/three@0.160.0/build/three.module.js';
@@ -86,6 +102,9 @@ const FORWARD_LIMIT_DEG = 120;  // ルート方向からこの角度以内のリ
 const KMH_PER_RPM = 0.275;      // rpm から速度への換算係数（センサー連動）
 const CROSSFADE_FRAC = 0.2;     // 1歩のうち末尾この割合だけ不透明度を重ねる（二重像が見える時間）
 const SWITCH_DOLLY = 20;        // 切り替えのクロスフェード中だけ添えるドリー量（天球の前後移動）
+const MINIMAP_ZOOM = 17;        // ミニマップ（Google Map）のズーム
+const MINIMAP_UPDATE_MS = 120;  // ミニマップの更新間隔（毎フレームは重いので間引く）
+const MINIMAP_MAP_ID = 'DEMO_MAP_ID'; // Advanced Marker に必要な Map ID（本番は独自 ID 推奨）
 
 const el = (id) => document.getElementById(id);
 const canvas = el('view');
@@ -134,6 +153,10 @@ let ridden = 0;           // 速度を積分した実走行距離（表示用の
 let ridingTime = 0;       // 走行時間（ms）。漕いでいる間だけ進む
 let goalReached = false;  // 走行距離が全長に達したか
 let lastFrameTime = null;
+let minimap = null;       // Google Map インスタンス
+let riderMarker = null;   // 現在地マーカー（進行方向の矢印）
+let riderInner = null;    // 現在地アイコンの矢印要素（回転を更新して使い回す）
+let minimapAccum = 0;     // ミニマップ更新の間引き用タイマー
 
 resize();
 window.addEventListener('resize', resize);
@@ -165,6 +188,7 @@ async function start() {
     cumulative = buildCumulative(routePath);
     totalDistance = cumulative[cumulative.length - 1];
     el('total').textContent = Math.round(totalDistance);
+    initMinimap().catch((error) => console.warn('ミニマップ初期化に失敗:', error));
 
     const panoId = await fetchPanoId(routePath[0]);
     if (!panoId) {
@@ -475,6 +499,14 @@ function routeBearingAt(d) {
   return bearingDeg(positionAt(d), positionAt(Math.min(totalDistance, d + LOOK_AHEAD_M)));
 }
 
+// ルート上の距離 d が乗っている区間の方位（終端でも退化しない・ミニマップの矢印用）
+function routeHeadingAt(d) {
+  const clamped = Math.max(0, Math.min(d, totalDistance));
+  let i = 1;
+  while (i < cumulative.length - 1 && cumulative[i] < clamped) i++;
+  return bearingDeg(routePath[i - 1], routePath[i]);
+}
+
 // 座標をルート上へ投影し、現在位置以降で最も近い距離を返す（後戻りしない）
 function projectOntoRoute(location, minDistance) {
   let bestDistance = minDistance;
@@ -582,6 +614,12 @@ function animate(timestamp) {
   // 走行時間は漕いでいる間（rpm>0）かつゴール前だけ進める
   if (cadenceRpm > 0 && !goalReached) ridingTime += dtMs;
   el('time').textContent = fmtTime(ridingTime);
+  // ミニマップ（現在地を中心に、進行方向はルートの向き）。負荷軽減のため間引いて更新
+  minimapAccum += dtMs;
+  if (minimapAccum >= MINIMAP_UPDATE_MS) {
+    minimapAccum = 0;
+    updateMinimap(positionAt(ridden), routeHeadingAt(ridden));
+  }
 
   const phi = THREE.MathUtils.degToRad(90 - lat);
   const theta = THREE.MathUtils.degToRad(lon);
@@ -629,6 +667,80 @@ function fmtTime(ms) {
   const total = Math.floor(ms / 1000);
   const minutes = Math.floor(total / 60);
   return `${minutes}:${String(total % 60).padStart(2, '0')}`;
+}
+
+// --- ミニマップ（Google Map）---
+// Maps JavaScript API を動的に読み込む（キーは /config.js 経由でブラウザへ）
+function loadMapsApi() {
+  return new Promise((resolve, reject) => {
+    if (window.google && window.google.maps) return resolve();
+    if (!window.MAPS_API_KEY) return reject(new Error('MAPS_API_KEY が未設定'));
+    window.__onMapsReady = () => resolve();
+    const script = document.createElement('script');
+    script.src = `https://maps.googleapis.com/maps/api/js?key=${encodeURIComponent(window.MAPS_API_KEY)}&loading=async&callback=__onMapsReady`;
+    script.async = true;
+    script.onerror = () => reject(new Error('Maps API の読み込みに失敗'));
+    document.head.appendChild(script);
+  });
+}
+
+// スタート/ゴール用の丸ドット要素
+function dotInner(color) {
+  const d = document.createElement('div');
+  d.style.cssText = `position:absolute;left:0;top:0;width:12px;height:12px;border-radius:50%;`
+    + `background:${color};border:1.5px solid #fff;box-sizing:border-box;transform:translate(-50%,-50%);`;
+  return d;
+}
+
+// 現在地用の矢印要素（heading 度で回転）
+function arrowInner(heading) {
+  const d = document.createElement('div');
+  d.style.cssText = 'position:absolute;left:0;top:0;transform-origin:50% 50%;';
+  d.innerHTML = '<svg width="18" height="18" viewBox="0 0 18 18">'
+    + '<polygon points="9,1 15,16 9,12 3,16" fill="#fff" stroke="#111" stroke-width="1"/></svg>';
+  d.style.transform = `translate(-50%,-50%) rotate(${heading}deg)`;
+  return d;
+}
+
+// content 用に inner を 0 サイズ wrap で包む（中心が position に来る）
+function wrapContent(inner) {
+  const wrap = document.createElement('div');
+  wrap.style.cssText = 'position:relative;width:0;height:0;';
+  wrap.appendChild(inner);
+  return wrap;
+}
+
+// 経路・スタート・ゴール・現在地マーカーを作成する（現在地を中心に追従）
+async function initMinimap() {
+  await loadMapsApi();
+  const { AdvancedMarkerElement } = await google.maps.importLibrary('marker');
+  minimap = new google.maps.Map(el('minimap-map'), {
+    center: routePath[0],
+    zoom: MINIMAP_ZOOM,
+    mapId: MINIMAP_MAP_ID,
+    disableDefaultUI: true,
+    gestureHandling: 'none',
+    keyboardShortcuts: false,
+    clickableIcons: false,
+  });
+  new google.maps.Polyline({
+    map: minimap, path: routePath,
+    strokeColor: '#3399ff', strokeOpacity: 0.9, strokeWeight: 4,
+  });
+  new AdvancedMarkerElement({ map: minimap, position: routePath[0], content: wrapContent(dotInner('#2ecc71')) }); // スタート
+  new AdvancedMarkerElement({ map: minimap, position: routePath[routePath.length - 1], content: wrapContent(dotInner('#e74c3c')) }); // ゴール
+  riderInner = arrowInner(currentHeading);
+  riderMarker = new AdvancedMarkerElement({
+    map: minimap, position: routePath[0], content: wrapContent(riderInner), zIndex: 2,
+  });
+}
+
+// 現在地を中心に据え、マーカー位置と進行方向を更新する
+function updateMinimap(center, headingDeg) {
+  if (!minimap) return;
+  minimap.setCenter(center);
+  riderMarker.position = center;
+  riderInner.style.transform = `translate(-50%,-50%) rotate(${headingDeg}deg)`;
 }
 
 function resize() {
