@@ -130,7 +130,8 @@ let lat = 0;
 let cadenceRpm = 0;       // センサーから受信した現在ケイデンス
 let speedKmh = 0;         // それを換算した現在速度
 let pendingDistance = 0;  // まだパノラマ切替に反映していない走行距離
-let ridden = 0;           // 速度を積分した実走行距離（表示用の現在位置）
+let ridden = 0;           // 速度を積分した実走行距離（表示用の現在位置・ゴール判定）
+let goalReached = false;  // 走行距離が全長に達したか
 let lastFrameTime = null;
 
 resize();
@@ -271,8 +272,7 @@ async function planNext() {
   const target = await walkAhead(currentMeta, routeCursor);
   if (id !== planId) return; // 新しい計画が始まっていたら破棄
   if (!target) {
-    face(routeBearingAt(routeCursor));
-    setStatus('ゴール／行き止まり');
+    setStatus('ゴール'); // 行き止まり（パノラマが尽きた場合の保険）
     return;
   }
   // 現在地の正面は「次に描画するパノラマ」の方向
@@ -544,10 +544,15 @@ function animate(timestamp) {
   const advance = (speedKmh / 3.6) * (dtMs / 1000);
   pendingDistance += advance;
   ridden = Math.min(totalDistance, ridden + advance); // 速度から算出した実走行距離
+  // 走行距離が全長に達したらゴール。以降は新しい切り替えを始めない
+  if (!goalReached && ridden >= totalDistance) {
+    goalReached = true;
+    setStatus('ゴール');
+  }
   // 次パノラマが未準備なら手前で待機（溜め込まない）
   if (!nextArmed && pendingDistance > STEP_M) pendingDistance = STEP_M;
-  // 次パノラマが用意でき次第、前方に配置して寄せを開始する
-  if (nextTarget && !nextArmed) armNext();
+  // 次パノラマが用意でき次第、前方に配置して寄せを開始する（ゴール後は始めない）
+  if (!goalReached && nextTarget && !nextArmed) armNext();
 
   const phase = Math.min(pendingDistance, STEP_M) / STEP_M;
   // 切り替え以外は静止（走行中の前進感は別エフェクトで検討）。
