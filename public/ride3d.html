@@ -47,7 +47,7 @@
 
 <canvas id="view"></canvas>
 <div id="overlay">
-  <div><b id="speed">0.0</b> km/h ・ <b id="rpm">0</b> rpm</div>
+  <div><b id="speed">0.0</b> km/h ・ <b id="rpm">0</b> rpm ・ 時間 <span id="time">0:00</span></div>
   <div>距離 <span id="distance">0</span> / <span id="total">0</span> m ・ <span id="progress">0</span>% ・ <span id="steps">0</span>歩</div>
   <div>方位補正 <span id="offset">-</span>°（進行 <span id="dir">-</span>° / 画像 <span id="pano">-</span>°）</div>
   <div id="status">準備中…</div>
@@ -131,6 +131,7 @@ let cadenceRpm = 0;       // センサーから受信した現在ケイデンス
 let speedKmh = 0;         // それを換算した現在速度
 let pendingDistance = 0;  // まだパノラマ切替に反映していない走行距離
 let ridden = 0;           // 速度を積分した実走行距離（表示用の現在位置・ゴール判定）
+let ridingTime = 0;       // 走行時間（ms）。漕いでいる間だけ進む
 let goalReached = false;  // 走行距離が全長に達したか
 let lastFrameTime = null;
 
@@ -578,6 +579,9 @@ function animate(timestamp) {
   el('rpm').textContent = cadenceRpm.toFixed(0);
   el('distance').textContent = Math.round(ridden);
   el('progress').textContent = ((ridden / totalDistance) * 100).toFixed(0);
+  // 走行時間は漕いでいる間（rpm>0）かつゴール前だけ進める
+  if (cadenceRpm > 0 && !goalReached) ridingTime += dtMs;
+  el('time').textContent = fmtTime(ridingTime);
 
   const phi = THREE.MathUtils.degToRad(90 - lat);
   const theta = THREE.MathUtils.degToRad(lon);
@@ -618,6 +622,13 @@ function setupInteraction() {
 
 function setStatus(text) {
   el('status').textContent = text;
+}
+
+// ミリ秒を m:ss 形式に整形する
+function fmtTime(ms) {
+  const total = Math.floor(ms / 1000);
+  const minutes = Math.floor(total / 60);
+  return `${minutes}:${String(total % 60).padStart(2, '0')}`;
 }
 
 function resize() {
