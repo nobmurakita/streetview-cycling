@@ -102,6 +102,7 @@ const FORWARD_LIMIT_DEG = 120;  // ルート方向からこの角度以内のリ
 const KMH_PER_RPM = 0.275;      // rpm から速度への換算係数（センサー連動）
 const CROSSFADE_FRAC = 0.2;     // 1歩のうち末尾この割合だけ不透明度を重ねる（二重像が見える時間）
 const SWITCH_DOLLY = 20;        // 切り替えのクロスフェード中だけ添えるドリー量（天球の前後移動）
+const GOAL_EPS_M = 1;           // 次パノラマが経路上でこの距離以上進まなければ終端とみなし前進を止める
 const MINIMAP_ZOOM = 17;        // ミニマップ（Google Map）のズーム
 const MINIMAP_UPDATE_MS = 120;  // ミニマップの更新間隔（毎フレームは重いので間引く）
 const MINIMAP_MAP_ID = 'DEMO_MAP_ID'; // Advanced Marker に必要な Map ID（本番は独自 ID 推奨）
@@ -148,8 +149,7 @@ let lat = 0;
 
 let cadenceRpm = 0;       // センサーから受信した現在ケイデンス
 let speedKmh = 0;         // それを換算した現在速度
-let pendingDistance = 0;  // まだパノラマ切替に反映していない走行距離
-let ridden = 0;           // 速度を積分した実走行距離（表示用の現在位置・ゴール判定）
+let ridden = 0;           // 速度を積分した経路上の現在位置（表示・ゴール判定・切替の基準）
 let ridingTime = 0;       // 走行時間（ms）。漕いでいる間だけ進む
 let goalReached = false;  // 走行距離が全長に達したか
 let lastFrameTime = null;
@@ -208,13 +208,13 @@ async function start() {
   }
 }
 
-// スペースで手動前進：残り距離を埋めて次フレームでコミットさせる（デバッグ用）
+// スペースで手動前進：現在地を次パノラマの経路最近点まで進めて確定させる（デバッグ用）
 function manualStep() {
   if (!nextTarget) {
     setStatus('先を計算中…（少し待ってスペース）');
     return;
   }
-  pendingDistance = STEP_M;
+  ridden = Math.min(totalDistance, Math.max(ridden, nextTarget.cursor));
 }
 
 // lon から進行方向ベクトル（xz 平面）を求める
@@ -265,7 +265,8 @@ function armNext() {
   inc.renderOrder = 1;                    // 現在の天球の上に重ねる
   inc.material.opacity = 0;
   inc.visible = true;
-  armPhase = Math.min(pendingDistance, STEP_M) / STEP_M;
+  const stepLen = Math.max(1, nextTarget.cursor - routeCursor);
+  armPhase = Math.min(1, Math.max(0, (ridden - routeCursor) / stepLen));
   nextArmed = true;
 }
 
@@ -296,9 +297,11 @@ async function planNext() {
   nextTarget = null;
   const target = await walkAhead(currentMeta, routeCursor);
   if (id !== planId) return; // 新しい計画が始まっていたら破棄
-  if (!target) {
-    setStatus('ゴール'); // 行き止まり（パノラマが尽きた場合の保険）
-    return;
+  // 次が無い／進んでも経路位置が進まない（＝経路の終端）なら、以降のパノラマ切替を止める
+  if (!target || target.cursor <= routeCursor + GOAL_EPS_M) {
+    goalReached = true; // 走行時間・ステータスも停止（コース終端）
+    setStatus('ゴール');
+    return; // nextTarget は null のまま
   }
   // 現在地の正面は「次に描画するパノラマ」の方向
   face(bearingDeg(posOf(currentMeta), posOf(target.meta)));
@@ -573,23 +576,29 @@ function animate(timestamp) {
   const dtMs = lastFrameTime === null ? 0 : timestamp - lastFrameTime;
   lastFrameTime = timestamp;
 
-  // 速度を距離に積分（phase = pendingDistance / STEP_M が1歩の進捗）
+  // 速度を積分して経路上の現在位置を進める
   const advance = (speedKmh / 3.6) * (dtMs / 1000);
-  pendingDistance += advance;
-  ridden = Math.min(totalDistance, ridden + advance); // 速度から算出した実走行距離
+  ridden = Math.min(totalDistance, ridden + advance);
+  // 次パノラマが未準備の間は現在地から STEP_M 以上先へ進めない（マップが先走らないように）
+  if (!nextArmed) ridden = Math.min(ridden, routeCursor + STEP_M);
+
   // 走行距離が全長に達したらゴール。以降は新しい切り替えを始めない
   if (!goalReached && ridden >= totalDistance) {
     goalReached = true;
     setStatus('ゴール');
   }
-  // 次パノラマが未準備なら手前で待機（溜め込まない）
-  if (!nextArmed && pendingDistance > STEP_M) pendingDistance = STEP_M;
-  // 次パノラマが用意でき次第、前方に配置して寄せを開始する（ゴール後は始めない）
-  if (!goalReached && nextTarget && !nextArmed) armNext();
+  // 次パノラマが用意でき次第、前方に配置して寄せを開始する
+  // （終端で planNext が次を用意しなくなるので、これで自然に切り替えが止まる）
+  if (nextTarget && !nextArmed) armNext();
 
-  const phase = Math.min(pendingDistance, STEP_M) / STEP_M;
-  // 切り替え以外は静止（走行中の前進感は別エフェクトで検討）。
-  // クロスフェード中だけ、現在の天球を少し後退・次の天球を前方から少し寄せてドリーを添える。
+  // 1歩の進捗。切り替えは STEP_M 固定ではなく「次パノラマの経路最近点(cursor)」で行う
+  let phase = 0;
+  if (nextArmed) {
+    const stepLen = Math.max(1, nextTarget.cursor - routeCursor);
+    phase = Math.min(1, Math.max(0, (ridden - routeCursor) / stepLen));
+  }
+
+  // 切り替え以外は静止。クロスフェード中だけ、現在の天球を少し後退・次を前方から寄せてドリーを添える
   if (nextArmed) {
     const inc = spheres[activeIndex ^ 1];
     const fadeStart = Math.max(armPhase, 1 - CROSSFADE_FRAC);
@@ -601,11 +610,8 @@ function animate(timestamp) {
   } else {
     spheres[activeIndex].position.set(0, 0, 0);
   }
-  // 1歩ぶん進み、次が寄せ切れていれば確定（残りは次の歩へ持ち越し）
-  if (pendingDistance >= STEP_M && nextArmed) {
-    commitNext();
-    pendingDistance -= STEP_M;
-  }
+  // 現在地が次パノラマの経路最近点に到達したら確定する
+  if (nextArmed && ridden >= nextTarget.cursor) commitNext();
 
   el('speed').textContent = speedKmh.toFixed(1);
   el('rpm').textContent = cadenceRpm.toFixed(0);
