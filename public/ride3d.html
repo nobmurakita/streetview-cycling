@@ -47,7 +47,8 @@
 
 <canvas id="view"></canvas>
 <div id="overlay">
-  <div><b id="speed">0.0</b> km/h ・ <b id="rpm">0</b> rpm ・ <span id="progress">0</span>% ・ <span id="steps">0</span>歩</div>
+  <div><b id="speed">0.0</b> km/h ・ <b id="rpm">0</b> rpm</div>
+  <div>距離 <span id="distance">0</span> / <span id="total">0</span> m ・ <span id="progress">0</span>% ・ <span id="steps">0</span>歩</div>
   <div>方位補正 <span id="offset">-</span>°（進行 <span id="dir">-</span>° / 画像 <span id="pano">-</span>°）</div>
   <div id="status">準備中…</div>
   <div class="hint">センサーの速度で自動前進 ／ スペース: 手動前進 ／ ← →: 向き補正</div>
@@ -129,6 +130,7 @@ let lat = 0;
 let cadenceRpm = 0;       // センサーから受信した現在ケイデンス
 let speedKmh = 0;         // それを換算した現在速度
 let pendingDistance = 0;  // まだパノラマ切替に反映していない走行距離
+let ridden = 0;           // 速度を積分した実走行距離（表示用の現在位置）
 let lastFrameTime = null;
 
 resize();
@@ -160,6 +162,7 @@ async function start() {
     }
     cumulative = buildCumulative(routePath);
     totalDistance = cumulative[cumulative.length - 1];
+    el('total').textContent = Math.round(totalDistance);
 
     const panoId = await fetchPanoId(routePath[0]);
     if (!panoId) {
@@ -538,7 +541,9 @@ function animate(timestamp) {
   lastFrameTime = timestamp;
 
   // 速度を距離に積分（phase = pendingDistance / STEP_M が1歩の進捗）
-  pendingDistance += (speedKmh / 3.6) * (dtMs / 1000);
+  const advance = (speedKmh / 3.6) * (dtMs / 1000);
+  pendingDistance += advance;
+  ridden = Math.min(totalDistance, ridden + advance); // 速度から算出した実走行距離
   // 次パノラマが未準備なら手前で待機（溜め込まない）
   if (!nextArmed && pendingDistance > STEP_M) pendingDistance = STEP_M;
   // 次パノラマが用意でき次第、前方に配置して寄せを開始する
@@ -566,6 +571,8 @@ function animate(timestamp) {
 
   el('speed').textContent = speedKmh.toFixed(1);
   el('rpm').textContent = cadenceRpm.toFixed(0);
+  el('distance').textContent = Math.round(ridden);
+  el('progress').textContent = ((ridden / totalDistance) * 100).toFixed(0);
 
   const phi = THREE.MathUtils.degToRad(90 - lat);
   const theta = THREE.MathUtils.degToRad(lon);
