@@ -32,6 +32,7 @@ const MIME_TYPES = {
   '.css': 'text/css; charset=utf-8',
   '.kml': 'application/vnd.google-earth.kml+xml; charset=utf-8',
   '.kmz': 'application/vnd.google-earth.kmz',
+  '.gpx': 'application/gpx+xml; charset=utf-8',
 };
 
 // 配信対象は public/ 以下のみ。.env などルートのファイルは配信されない
@@ -49,6 +50,12 @@ const server = http.createServer((req, res) => {
   // 経路取得（Directions REST をプロキシ）
   if (urlPath === '/route') {
     handleRoute(req, res);
+    return;
+  }
+
+  // 外部サイトの GPX を取得（ブラウザの CORS 制限を回避するためサーバー経由で中継）
+  if (urlPath === '/gpx') {
+    handleGpx(req, res);
     return;
   }
 
@@ -196,6 +203,31 @@ async function handleRoute(req, res) {
       }
     }
     sendJson(res, { status: 'OK', path });
+  } catch (error) {
+    res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: String(error) }));
+  }
+}
+
+// --- GPX 中継（外部サイトの GPX を CORS 制限なしに取得する）---
+async function handleGpx(req, res) {
+  try {
+    const target = new URL(req.url, 'http://localhost').searchParams.get('url');
+    // http/https のみ許可（file:// などのローカル参照を防ぐ）
+    if (!target || !/^https?:\/\//i.test(target)) {
+      res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('url パラメータ（http/https）が必要です');
+      return;
+    }
+    const response = await fetch(target);
+    if (!response.ok) {
+      res.writeHead(response.status);
+      res.end();
+      return;
+    }
+    const text = await response.text();
+    res.writeHead(200, { 'Content-Type': 'application/gpx+xml; charset=utf-8' });
+    res.end(text);
   } catch (error) {
     res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({ error: String(error) }));

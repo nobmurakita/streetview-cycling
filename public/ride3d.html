@@ -103,6 +103,9 @@ const KMH_PER_RPM = 0.275;      // rpm から速度への換算係数（セン�
 const CROSSFADE_FRAC = 0.2;     // 1歩のうち末尾この割合だけ不透明度を重ねる（二重像が見える時間）
 const SWITCH_DOLLY = 20;        // 切り替えのクロスフェード中だけ添えるドリー量（天球の前後移動）
 const GOAL_EPS_M = 1;           // 次パノラマが経路上でこの距離以上進まなければ終端とみなし前進を止める
+const ROUTE_MAX_OFFSET_M = 10;  // 表示するパノラマの経路からの最大オフセット（これを超えて経路外にずれたパノラマは表示しない）
+const GAP_MIN_M = 60;           // 経路上の次パノラマまでこの距離以上空いたら（＝カバレッジ無し）グレー表示で橋渡しする
+const GRAY_COLOR = 0x555555;    // カバレッジが無い区間の代替表示色
 const MINIMAP_ZOOM = 17;        // ミニマップ（Google Map）の初期ズーム
 const MINIMAP_ZOOM_MIN = 3;     // ホイールズームの下限
 const MINIMAP_ZOOM_MAX = 21;    // ホイールズームの上限
@@ -114,6 +117,8 @@ const el = (id) => document.getElementById(id);
 const canvas = el('view');
 
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+// パノラマが無い区間は天球を隠し、この背景色（グレー一色）を見せる
+renderer.setClearColor(GRAY_COLOR, 1);
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(75, 1, 0.1, 1100);
 // クロスフェード用に天球を2つ用意する（現在表示中と、フェードインしてくる次のパノラマ）
@@ -144,7 +149,9 @@ let panoHeading = 0;
 let lastElevation = null;
 let headingOffset = 180;
 
-let nextTarget = null;    // 先読み済みの次パノラマ { meta, routePos, texture, facing }
+let nextTarget = null;    // 先読み済みの次パノラマ { meta, routePos, texture, facing, gap }
+let grayToEnd = false;    // 前方にルート上のパノラマが無く、終端までグレー表示にするか
+let pendingManualStep = false; // 先読み中に押された手動前進の予約（完了時に自動実行）
 let planId = 0;           // 先読み計画の世代（古い計画を破棄する）
 let stepCount = 0;
 let lon = 0;
@@ -205,20 +212,36 @@ async function start() {
     // 初期表示の正面を先に求め、その向きの視野タイルを読む
     const first = await walkAhead(meta, routePos);
     const facing = first ? bearingDeg(posOf(meta), posOf(first.meta)) : routeBearingAt(routePos);
-    const texture = await buildPanoramaTexture(panoId, meta, facing);
-    showFirst({ meta, texture, routePos, facing });
+    if (onRoute({ meta, routePos }) && isOfficial(meta)) {
+      const texture = await buildPanoramaTexture(panoId, meta, facing);
+      showFirst({ meta, texture, routePos, facing });
+    } else {
+      // 起点のパノラマが経路外／非公式：表示せずグレーで開始し、最初の経路上の公式パノラマで復帰する
+      setStatus('経路上のパノラマを探索中…');
+      adoptCurrent({ meta, routePos, facing }); // 探索の起点（アンカー）としてだけ使う
+      planNext();
+    }
     requestAnimationFrame(animate);
   } catch (error) {
     showFatal(`読み込みエラー: ${error.message}`);
   }
 }
 
-// スペースで手動前進：現在地を次パノラマの経路最近点まで進めて確定させる（デバッグ用）
+// スペースで手動前進：現在地を次パノラマの経路最近点まで進めて確定させる（デバッグ用）。
+// まだ先読み中なら予約しておき、完了時（planNext）に自動で前進する（再度スペースは不要）
 function manualStep() {
-  if (!nextTarget) {
-    setStatus('先を計算中…（少し待ってスペース）');
+  if (goalReached) return; // ゴール後は何もしない
+  if (grayToEnd) {         // 前方にパノラマが無い（グレー末端）：グレーのまま STEP_M ずつ手動で終端へ進める
+    pendingManualStep = false;
+    ridden = Math.min(totalDistance, ridden + STEP_M);
     return;
   }
+  if (!nextTarget) {
+    pendingManualStep = true;
+    setStatus('先を計算中…（完了後に前進します）');
+    return;
+  }
+  pendingManualStep = false;
   ridden = Math.min(totalDistance, Math.max(ridden, nextTarget.routePos));
 }
 
@@ -296,23 +319,57 @@ function commitNext() {
   planNext();
 }
 
-// links を STEP_M 分辿って次の描画対象を決める。到着時の正面も先読みして持たせる
+// グレー区間（カバレッジ無し）を抜け、次の経路上パノラマへハードカットで復帰する
+function resumeFromGap() {
+  const target = nextTarget;
+  const oldIdx = activeIndex;
+  const newIdx = activeIndex ^ 1;
+  const inc = spheres[newIdx];
+  inc.material.map?.dispose();          // 使い回す天球の旧テクスチャを破棄
+  inc.material.map = target.texture;
+  inc.material.needsUpdate = true;
+  inc.material.opacity = 1;
+  inc.rotation.y = 0;
+  inc.position.set(0, 0, 0);
+  inc.renderOrder = 0;
+  inc.visible = true;
+  spheres[oldIdx].visible = false;
+  activeIndex = newIdx;
+  nextTarget = null;
+  nextArmed = false;
+  stepCount++;
+  el('steps').textContent = stepCount;
+  adoptCurrent(target);
+  planNext();
+}
+
+// STEP_M 分先の次の描画対象を決める。到着時の正面も先読みして持たせる
 async function planNext() {
   const id = ++planId;
   nextTarget = null;
-  const target = await walkAhead(currentMeta, routePos);
+  grayToEnd = false;
+  const target = await findNext(currentMeta, routePos);
   if (id !== planId) return; // 新しい計画が始まっていたら破棄
-  // 次が無い／進んでも経路位置が進まない（＝経路の終端）なら、以降のパノラマ切替を止める
-  if (!target || target.routePos <= routePos + GOAL_EPS_M) {
-    goalReached = true; // 走行時間・ステータスも停止（コース終端）
-    setStatus('ゴール');
+  if (!target) {
+    pendingManualStep = false; // 前進先が無いので手動前進の予約は解除
+    // 前方にルート上のパノラマが無い。終端なら停止、そうでなければ終端までグレー表示で前進
+    if (routePos >= totalDistance - GOAL_EPS_M) {
+      goalReached = true;
+      setStatus('ゴール');
+    } else {
+      grayToEnd = true;
+      setStatus('経路上にパノラマがありません');
+    }
     return; // nextTarget は null のまま
   }
+  // リンク追跡で辿れた対象は連続カバレッジなのでグレーにしない。
+  // 位置ベース探索（リンク切れ）で、かつ次まで大きく空いた時だけグレーで橋渡しする
+  const gap = !target.viaLink && target.routePos - routePos > GAP_MIN_M;
   // 現在地の正面は「次に描画するパノラマ」の方向
   face(bearingDeg(posOf(currentMeta), posOf(target.meta)));
-  setStatus('走行中');
+  setStatus(gap ? '次のパノラマまでカバレッジがありません' : '走行中');
   // 次の対象に着いたとき向くべき方向（その先の対象への方位）を先に求めておく
-  const after = await walkAhead(target.meta, target.routePos);
+  const after = await findNext(target.meta, target.routePos);
   if (id !== planId) return;
   const facing = after ? bearingDeg(posOf(target.meta), posOf(after.meta)) : routeBearingAt(target.routePos);
   const texture = await buildPanoramaTexture(target.meta.panoId, target.meta, facing);
@@ -320,7 +377,62 @@ async function planNext() {
     texture.dispose();
     return;
   }
-  nextTarget = { meta: target.meta, routePos: target.routePos, texture, facing };
+  nextTarget = { meta: target.meta, routePos: target.routePos, texture, facing, gap };
+  if (pendingManualStep) manualStep(); // 先読み中に予約された手動前進を実行
+}
+
+// 次の描画対象を決める。まずリンク追跡（都心の道路グラフに沿い・地下回避・信頼できる主経路）、
+// リンクが経路上を進めなければ、経路近傍のパノラマだけを位置ベースで探す（経路外は採用しない）
+async function findNext(fromMeta, fromPos) {
+  const linked = await walkAhead(fromMeta, fromPos);
+  // リンク追跡で辿れても、経路外・非公式のパノラマは表示しない（別ルートや不安定な投稿画像に意味はない）
+  if (linked && linked.routePos > fromPos + GOAL_EPS_M && onRoute(linked) && isOfficial(linked.meta)) {
+    linked.viaLink = true;   // 経路上のリンク＝連続カバレッジ（グレーにしない）
+    return linked;
+  }
+  const found = await searchOnRoute(fromMeta, fromPos);
+  if (found) found.viaLink = false; // 位置ベース＝リンク切れ後の復帰候補
+  return found;
+}
+
+// パノラマが経路上（ROUTE_MAX_OFFSET_M 以内）にあるか
+function onRoute(target) {
+  return distanceM(posOf(target.meta), positionAt(target.routePos)) <= ROUTE_MAX_OFFSET_M;
+}
+
+// Google 公式画像か（ユーザー投稿フォトスフィアはタイル欠損・リンク無しで不安定なため使わない）。
+// copyright が "Photo by: Google"＝Google 撮影、投稿は "Photo by: <個人名>" になる
+function isOfficial(meta) {
+  return /Photo by: Google/i.test(meta.copyright || '');
+}
+
+// ルート上を STEP_M ずつ前方へ進め、その地点の最寄りパノラマを探す。
+// 経路から ROUTE_MAX_OFFSET_M を超えて外れたパノラマは採用しない（グレー表示になる）。
+// 欠損・経路外はスキップし、前方に採用可能なパノラマが尽きたら null を返す。
+async function searchOnRoute(fromMeta, fromPos) {
+  const baseline = typeof fromMeta.originalElevationAboveEgm96 === 'number'
+    ? fromMeta.originalElevationAboveEgm96 : lastElevation;
+  for (let probe = fromPos + STEP_M; probe < totalDistance + STEP_M; probe += STEP_M) {
+    const at = Math.min(probe, totalDistance);
+    const panoId = await fetchPanoId(positionAt(at));
+    if (!panoId || panoId === fromMeta.panoId) {
+      if (at >= totalDistance) break; // 終端まで探して見つからず
+      continue;                       // 欠損／同一パノラマ → さらに前方へ
+    }
+    const meta = await fetchMetadata(panoId);
+    if (!isOfficial(meta)) continue; // 非公式（投稿）は使わない
+    // 地下・屋内ドリフト対策：直近標高から大きく下がるパノラマは地下とみなし除外
+    if (baseline !== null && typeof meta.originalElevationAboveEgm96 === 'number' &&
+        meta.originalElevationAboveEgm96 < baseline - ELEVATION_DROP_M) {
+      continue;
+    }
+    const routePos = projectOntoRoute(posOf(meta), fromPos);
+    if (routePos <= fromPos + GOAL_EPS_M) continue; // 経路上で進まないものは飛ばす
+    // 経路から外れたパノラマは採用しない（その区間はグレーのままにする）
+    if (distanceM(posOf(meta), positionAt(routePos)) > ROUTE_MAX_OFFSET_M) continue;
+    return { meta, routePos };
+  }
+  return null;
 }
 
 // links を辿り、累積距離が STEP_M に最も近いパノラマを返す（間引き）
@@ -337,6 +449,7 @@ async function walkAhead(fromMeta, fromPos) {
     const link = chooseForwardLink(meta.links || [], routeBearingAt(routePos), elevation);
     if (!link) break;
     const nextMeta = await fetchMetadata(link.panoId);
+    if (!isOfficial(nextMeta)) break; // 非公式（投稿）パノラマへは進まない（以降は位置ベース探索に任せる）
     const position = posOf(nextMeta);
     const nextTraveled = traveled + distanceM(previous, position);
     // 1歩は必ず進む。2歩目以降は、手前で止まる方が STEP_M に近ければそこで確定
@@ -408,10 +521,15 @@ async function buildPanoramaTexture(panoId, meta, facing) {
 // 指定 zoom のタイルを lonCenter±halfDeg の範囲だけ、キャンバス解像度に合わせて描く
 async function drawTiles(ctx, panoId, meta, zoom, lonCenter, halfDeg, canvasWidth, canvasHeight) {
   const grid = tileGridOf(meta, zoom);
-  const tileW = canvasWidth / grid.cols;
-  const tileH = canvasHeight / grid.rows;
+  // このレベルの実ピクセル寸法をキャンバス（最高精細レベル基準）へスケールする。
+  // imageWidth がタイル幅の整数倍でなくても、ベース(zoom1)と中央(zoom3)のスケールが一致するよう
+  // cols/rows ではなく実レベル寸法(levelWidth/levelHeight)で割る
+  const sx = canvasWidth / grid.levelWidth;
+  const sy = canvasHeight / grid.levelHeight;
+  const tileW = meta.tileWidth * sx;
+  const tileH = meta.tileHeight * sy;
   const jobs = [];
-  for (const { x, y } of windowTiles(grid.cols, grid.rows, lonCenter, halfDeg)) {
+  for (const { x, y } of windowTiles(grid, lonCenter, halfDeg)) {
     jobs.push(
       loadTile(panoId, grid.zoom, x, y)
         .then((img) => ctx.drawImage(img, x * tileW, y * tileH, tileW, tileH))
@@ -434,20 +552,24 @@ function tileGridOf(meta, zoom) {
     levelHeight,
     cols: Math.ceil(levelWidth / meta.tileWidth),
     rows: Math.ceil(levelHeight / meta.tileHeight),
+    // 実タイル数（小数含む）。末尾タイルが半端でも u/v→タイル番号を正しく求めるのに使う
+    tilesX: levelWidth / meta.tileWidth,
+    tilesY: levelHeight / meta.tileHeight,
   };
 }
 
 // lonCenter を中心に ±halfDeg の角度範囲に入るタイル座標を列挙する（横は 360° 折り返し）
-function windowTiles(cols, rows, lonCenter, halfDeg) {
+function windowTiles(grid, lonCenter, halfDeg) {
+  const { cols, rows, tilesX, tilesY } = grid;
   const halfU = halfDeg / 360;
   const halfV = halfDeg / 180;
   const uCenter = (((lonCenter % 360) + 360) % 360) / 360;
   const vCenter = 0.5; // 正面は水平（lat 0）
-  // 上限・下限とも floor にして中心の左右・上下に偏りが出ないようにする
-  const xMin = Math.floor((uCenter - halfU) * cols);
-  const xMax = Math.floor((uCenter + halfU) * cols);
-  const yMin = Math.max(0, Math.floor((vCenter - halfV) * rows));
-  const yMax = Math.min(rows - 1, Math.floor((vCenter + halfV) * rows));
+  // 実タイル数で番号化（cols/rows は末尾が半端タイルの分だけずれるため使わない）
+  const xMin = Math.floor((uCenter - halfU) * tilesX);
+  const xMax = Math.floor((uCenter + halfU) * tilesX);
+  const yMin = Math.max(0, Math.floor((vCenter - halfV) * tilesY));
+  const yMax = Math.min(rows - 1, Math.floor((vCenter + halfV) * tilesY));
   const tiles = [];
   for (let xi = xMin; xi <= xMax; xi++) {
     const x = ((xi % cols) + cols) % cols;
@@ -457,10 +579,40 @@ function windowTiles(cols, rows, lonCenter, halfDeg) {
 }
 
 // --- サーバー API ---
+// クエリ ?gpx=<URL> があれば GPX を、無ければ従来の Directions を経路とする
 async function fetchRoute() {
+  const gpxUrl = new URLSearchParams(location.search).get('gpx');
+  if (gpxUrl) return fetchGpxRoute(gpxUrl);
   const response = await fetch(`/route?origin=${RIDE_ROUTE.origin}&destination=${RIDE_ROUTE.destination}&mode=${RIDE_ROUTE.mode}`);
   const data = await response.json();
   return data.path || [];
+}
+
+// GPX を取得して経路配列に変換する。外部サイト(絶対URL)は CORS 回避のためサーバー経由で取得する
+async function fetchGpxRoute(url) {
+  const fetchUrl = /^https?:\/\//i.test(url) ? `/gpx?url=${encodeURIComponent(url)}` : url;
+  const response = await fetch(fetchUrl);
+  if (!response.ok) throw new Error(`GPX の取得に失敗しました (${response.status})`);
+  return parseGpx(await response.text());
+}
+
+// GPX テキストから経路点 [{lat, lng}] を抽出する（trkpt を優先、無ければ rtept / wpt）
+function parseGpx(text) {
+  const doc = new DOMParser().parseFromString(text, 'application/xml');
+  if (doc.querySelector('parsererror')) throw new Error('GPX の解析に失敗しました');
+  let nodes = doc.getElementsByTagName('trkpt');
+  if (!nodes.length) nodes = doc.getElementsByTagName('rtept');
+  if (!nodes.length) nodes = doc.getElementsByTagName('wpt');
+  const path = [];
+  for (const node of nodes) {
+    const lat = Number(node.getAttribute('lat'));
+    const lng = Number(node.getAttribute('lon'));
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+    // 連続する重複点は除去する
+    const last = path[path.length - 1];
+    if (!last || last.lat !== lat || last.lng !== lng) path.push({ lat, lng });
+  }
+  return path;
 }
 
 async function fetchPanoId(location) {
@@ -584,17 +736,25 @@ function animate(timestamp) {
   // 速度を積分して経路上の現在位置を進める
   const advance = (speedKmh / 3.6) * (dtMs / 1000);
   ridden = Math.min(totalDistance, ridden + advance);
-  // 次パノラマが未準備の間は現在地から STEP_M 以上先へ進めない（マップが先走らないように）
-  if (!nextArmed) ridden = Math.min(ridden, routePos + STEP_M);
+  const bridging = !!(nextTarget && nextTarget.gap); // グレーで次パノラマまで橋渡し中
+  // 次パノラマが未確定（先読み中）の間だけ、現在地から STEP_M 以上先へ進めない（マップが先走らないように）。
+  // 次パノラマが確定していれば、その経路最近点までは進める（手動前進で STEP_M より先へ一気に飛べるように）。
+  // 終端までグレーの間は、グレーを見せながらそのまま前進させる
+  if (!nextTarget && !grayToEnd) ridden = Math.min(ridden, routePos + STEP_M);
 
   // 走行距離が全長に達したらゴール。以降は新しい切り替えを始めない
   if (!goalReached && ridden >= totalDistance) {
     goalReached = true;
     setStatus('ゴール');
   }
-  // 次パノラマが用意でき次第、前方に配置して寄せを開始する
+  // 次パノラマが用意でき次第、前方に配置して寄せを開始する（グレー橋渡しの対象は寄せない）
   // （終端で planNext が次を用意しなくなるので、これで自然に切り替えが止まる）
-  if (nextTarget && !nextArmed) armNext();
+  if (nextTarget && !nextTarget.gap && !nextArmed) armNext();
+
+  // グレー表示にする条件：まだパノラマを一度も表示していない（起点が経路外）か、
+  // 現在パノラマを1歩分見せたあと次パノラマに達するまでのカバレッジ無し区間
+  const grayActive = !spheres[activeIndex].material.map ||
+    ((bridging || grayToEnd) && ridden >= routePos + STEP_M);
 
   // 1歩の進捗。切り替えは STEP_M 固定ではなく「次パノラマの経路最近点(routePos)」で行う
   let phase = 0;
@@ -615,8 +775,15 @@ function animate(timestamp) {
   } else {
     spheres[activeIndex].position.set(0, 0, 0);
   }
+  // グレー区間では現在の天球を隠して背景色（グレー一色）を見せる
+  spheres[activeIndex].visible = !grayActive;
+
   // 現在地が次パノラマの経路最近点に到達したら確定する
-  if (nextArmed && ridden >= nextTarget.routePos) commitNext();
+  if (bridging && ridden >= nextTarget.routePos) {
+    resumeFromGap();          // グレー区間を抜けてハードカットで復帰
+  } else if (nextArmed && ridden >= nextTarget.routePos) {
+    commitNext();
+  }
 
   el('speed').textContent = speedKmh.toFixed(1);
   el('rpm').textContent = cadenceRpm.toFixed(0);
