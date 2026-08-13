@@ -93,7 +93,7 @@ const RIDE_ROUTE = {
 };
 const ZOOM = 3;                 // 中央の高解像タイルの zoom
 const BASE_ZOOM = 1;            // 前方に敷く低解像ベースの zoom
-const CENTER_HALF_DEG = 25;     // 高解像にする中央領域の半角
+const CENTER_HALF_DEG = 20;     // 高解像にする中央領域の半角（正面から上下左右 ±この角度）
 const BASE_HALF_DEG = 90;       // ベースを敷く範囲の半角（前方180°。視点固定なので全球は描かない）
 const STEP_M = 20;              // 描画するパノラマの間隔（links を辿ってこの距離ごとに描画）
 const LOOK_AHEAD_M = 20;        // ルート進行方向の先読み距離
@@ -558,42 +558,54 @@ function tileGridOf(meta, zoom) {
   };
 }
 
-// lonCenter を中心に ±halfDeg の角度範囲に入るタイル座標を列挙する（横は 360° 折り返し）
+// lonCenter を中心に ±halfDeg（上下左右）の角度範囲に「重なる」タイル座標を列挙する（横は 360° 折り返し）。
+// floor 両端で番号化すると窓が継ぎ目や半端タイル（末尾列/行）に掛かったとき選択が1枚に潰れ、
+// 鮮明域が細長く・偏って見える。各タイルの u/v 範囲が窓と交差するかで判定し、常に窓全体を覆う
 function windowTiles(grid, lonCenter, halfDeg) {
   const { cols, rows, tilesX, tilesY } = grid;
   const halfU = halfDeg / 360;
   const halfV = halfDeg / 180;
   const uCenter = (((lonCenter % 360) + 360) % 360) / 360;
-  const vCenter = 0.5; // 正面は水平（lat 0）
-  // 実タイル数で番号化（cols/rows は末尾が半端タイルの分だけずれるため使わない）
-  const xMin = Math.floor((uCenter - halfU) * tilesX);
-  const xMax = Math.floor((uCenter + halfU) * tilesX);
-  const yMin = Math.max(0, Math.floor((vCenter - halfV) * tilesY));
-  const yMax = Math.min(rows - 1, Math.floor((vCenter + halfV) * tilesY));
+  const uLo = uCenter - halfU;
+  const uHi = uCenter + halfU;
+  const vLo = 0.5 - halfV; // 正面は水平（lat 0）
+  const vHi = 0.5 + halfV;
+  // 縦は折り返さないので範囲が交差する行だけ（端は自然にクランプされる）
+  const ys = [];
+  for (let y = 0; y < rows; y++) {
+    if (y / tilesY < vHi && (y + 1) / tilesY > vLo) ys.push(y);
+  }
   const tiles = [];
-  for (let xi = xMin; xi <= xMax; xi++) {
-    const x = ((xi % cols) + cols) % cols;
-    for (let y = yMin; y <= yMax; y++) tiles.push({ x, y });
+  for (let x = 0; x < cols; x++) {
+    const t0 = x / tilesX;
+    const t1 = (x + 1) / tilesX;
+    // 横は周期 1 で折り返すため ±1 ずらして窓との交差を判定する
+    if ([-1, 0, 1].some((o) => t0 < uHi - o && t1 > uLo - o)) {
+      for (const y of ys) tiles.push({ x, y });
+    }
   }
   return tiles;
 }
 
 // --- サーバー API ---
-// クエリ ?gpx=<URL> があれば GPX を、無ければ従来の Directions を経路とする
+// クエリ ?gpx=<URL> / ?kml=<URL> があればそのファイルを、無ければ従来の Directions を経路とする
 async function fetchRoute() {
-  const gpxUrl = new URLSearchParams(location.search).get('gpx');
-  if (gpxUrl) return fetchGpxRoute(gpxUrl);
+  const params = new URLSearchParams(location.search);
+  const gpxUrl = params.get('gpx');
+  if (gpxUrl) return fetchRouteFile(gpxUrl, parseGpx);
+  const kmlUrl = params.get('kml');
+  if (kmlUrl) return fetchRouteFile(kmlUrl, parseKml);
   const response = await fetch(`/route?origin=${RIDE_ROUTE.origin}&destination=${RIDE_ROUTE.destination}&mode=${RIDE_ROUTE.mode}`);
   const data = await response.json();
   return data.path || [];
 }
 
-// GPX を取得して経路配列に変換する。外部サイト(絶対URL)は CORS 回避のためサーバー経由で取得する
-async function fetchGpxRoute(url) {
+// 経路ファイル(GPX/KML)を取得し parser で経路配列に変換する。外部サイト(絶対URL)は CORS 回避のためサーバー経由で取得する
+async function fetchRouteFile(url, parser) {
   const fetchUrl = /^https?:\/\//i.test(url) ? `/gpx?url=${encodeURIComponent(url)}` : url;
   const response = await fetch(fetchUrl);
-  if (!response.ok) throw new Error(`GPX の取得に失敗しました (${response.status})`);
-  return parseGpx(await response.text());
+  if (!response.ok) throw new Error(`経路ファイルの取得に失敗しました (${response.status})`);
+  return parser(await response.text());
 }
 
 // GPX テキストから経路点 [{lat, lng}] を抽出する（trkpt を優先、無ければ rtept / wpt）
@@ -611,6 +623,25 @@ function parseGpx(text) {
     // 連続する重複点は除去する
     const last = path[path.length - 1];
     if (!last || last.lat !== lat || last.lng !== lng) path.push({ lat, lng });
+  }
+  return path;
+}
+
+// KML テキストから経路点 [{lat, lng}] を抽出する（LineString 等の coordinates を順に連結）
+function parseKml(text) {
+  const doc = new DOMParser().parseFromString(text, 'application/xml');
+  if (doc.querySelector('parsererror')) throw new Error('KML の解析に失敗しました');
+  const path = [];
+  for (const node of doc.getElementsByTagName('coordinates')) {
+    // coordinates は "経度,緯度[,標高]" を空白/改行区切りで列挙する（GPX とは経度・緯度が逆順）
+    for (const token of node.textContent.trim().split(/\s+/)) {
+      if (!token) continue;
+      const [lng, lat] = token.split(',').map(Number);
+      if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+      // 連続する重複点は除去する
+      const last = path[path.length - 1];
+      if (!last || last.lat !== lat || last.lng !== lng) path.push({ lat, lng });
+    }
   }
   return path;
 }
